@@ -2600,8 +2600,12 @@ export interface ExtensionRuntimeState {
 	unregisterTaskRuntime(id: string, sourceId: string): void;
 	/** Snapshot exact runtime rows for a failed factory rollback. */
 	checkpointTaskRuntimes(): TaskRuntimeCheckpoint;
-	/** Restore exact runtime rows without re-registering or reactivating them. */
-	restoreTaskRuntimes(checkpoint: TaskRuntimeCheckpoint): void;
+	/** Begin deferring same-owner runtime replacement aborts until commit. */
+	beginTaskRuntimeTransaction(): void;
+	/** Commit the innermost factory transaction, aborting replaced rows at the outer commit. */
+	commitTaskRuntimeTransaction(): void;
+	/** Restore exact rows and discard only the transaction's own pending aborts. */
+	rollbackTaskRuntimeTransaction(checkpoint: TaskRuntimeCheckpoint): void;
 	/** Rebuild the selectable set from the extensions that are not suspended. */
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void;
 	/** Who owns runtime disposal: this session, or a caller that preloaded the runtime. */

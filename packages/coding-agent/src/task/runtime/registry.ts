@@ -168,6 +168,8 @@ export class TaskRuntimeRegistry {
 	}
 
 	readonly #runtimes = new Map<string, RegisteredRuntime>();
+	/** Prior rows replaced while an extension factory transaction is open; aborted only on commit. */
+	readonly #pendingReplacementAborts = new Map<string, RegisteredRuntime[]>();
 	#nextGeneration = 1;
 
 	constructor() {
@@ -182,7 +184,7 @@ export class TaskRuntimeRegistry {
 	}
 
 	/** Register or replace a runtime. Built-in ids are reserved. */
-	register(runtime: TaskRuntime, owner = CORE_OWNER): void {
+	register(runtime: TaskRuntime, owner = CORE_OWNER, options?: { readonly deferPreviousAbort?: boolean }): void {
 		assertRuntimeShape(runtime);
 		if (RESERVED_RUNTIME_IDS.has(runtime.id) && owner !== CORE_OWNER) {
 			throw new TaskRuntimeError("unsupported", `Runtime id "${runtime.id}" is reserved for OMP's built-in runtime`);
@@ -201,7 +203,15 @@ export class TaskRuntimeRegistry {
 				`Runtime id "${runtime.id}" is already registered by ${existing.owner}; a different owner cannot replace it.`,
 			);
 		}
-		existing?.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${runtime.id}" was replaced.`));
+		if (existing) {
+			if (options?.deferPreviousAbort) {
+				const pending = this.#pendingReplacementAborts.get(existing.id);
+				if (pending) pending.push(existing);
+				else this.#pendingReplacementAborts.set(existing.id, [existing]);
+			} else {
+				existing.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${runtime.id}" was replaced.`));
+			}
+		}
 		this.#runtimes.set(runtime.id, {
 			id: runtime.id,
 			runtime,
@@ -245,6 +255,26 @@ export class TaskRuntimeRegistry {
 		}
 	}
 
+	/** Commit a factory transaction: abort every replaced prior row exactly once. */
+	commitPendingReplacementAborts(): void {
+		for (const [id, entries] of this.#pendingReplacementAborts) {
+			for (const entry of entries) {
+				entry.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${id}" was replaced on commit.`));
+			}
+		}
+		this.#pendingReplacementAborts.clear();
+	}
+
+	/** Roll back the outermost factory transaction: abort replacements that never became checkpoint rows. */
+	abortPendingReplacementAborts(): void {
+		for (const [id, entries] of this.#pendingReplacementAborts) {
+			for (const entry of entries) {
+				entry.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${id}" was rolled back.`));
+			}
+		}
+		this.#pendingReplacementAborts.clear();
+	}
+
 	/** Snapshot every row (core included) for an exact rollback of a failed extension factory. */
 	checkpoint(): TaskRuntimeCheckpoint {
 		return { entries: [...this.#runtimes.values()] };
@@ -256,6 +286,15 @@ export class TaskRuntimeRegistry {
 	 * checkpoint rows regain their exact active flag, generation, and lifetime.
 	 */
 	restore(checkpoint: TaskRuntimeCheckpoint): void {
+		const checkpointEntries = new Set(checkpoint.entries);
+		// A pending prior row that is itself a checkpoint row was restored untouched;
+		// stop tracking it for a future commit. Prior rows from an outer transaction
+		// stay pending so that transaction can still abort them on its own commit.
+		for (const [id, entries] of this.#pendingReplacementAborts) {
+			const remaining = entries.filter(entry => !checkpointEntries.has(entry));
+			if (remaining.length > 0) this.#pendingReplacementAborts.set(id, remaining);
+			else this.#pendingReplacementAborts.delete(id);
+		}
 		const kept = new Set(checkpoint.entries.map(entry => entry.id));
 		for (const [id, entry] of this.#runtimes) {
 			if (kept.has(id)) continue;
@@ -294,6 +333,7 @@ export class TaskRuntimeRegistry {
 			this.#runtimes.delete(id);
 			entry.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${id}" was unloaded.`));
 		}
+		this.abortPendingReplacementAborts();
 		return removed;
 	}
 

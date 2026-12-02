@@ -137,6 +137,8 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	#taskRuntimeOwnership: "session" | "caller" = "session";
 	/** Every session-owned runtime ever registered, including suspended/unloaded ones. */
 	readonly #sessionTaskRuntimes = new Set<TaskRuntime>();
+	/** Nested extension-factory transactions; replacement aborts fire only at the outermost commit. */
+	#taskRuntimeTransactionDepth = 0;
 	/** Runtimes already disposed, so teardown and unload cannot double-dispose one. */
 	readonly #disposedTaskRuntimes = new Set<TaskRuntime>();
 
@@ -155,7 +157,9 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 
 	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void {
-		this.taskRuntimeRegistry.register(runtime, sourceId);
+		this.taskRuntimeRegistry.register(runtime, sourceId, {
+			deferPreviousAbort: this.#taskRuntimeTransactionDepth > 0,
+		});
 		this.taskRuntimeRegistrations.push({ runtime, sourceId });
 		if (this.#taskRuntimeOwnership === "session") this.#sessionTaskRuntimes.add(runtime);
 	}
@@ -180,20 +184,34 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		}
 	}
 
+	/** Snapshot exact runtime rows for a failed factory rollback. */
+	checkpointTaskRuntimes(): TaskRuntimeCheckpoint {
+		return this.taskRuntimeRegistry.checkpoint();
+	}
+
+	beginTaskRuntimeTransaction(): void {
+		this.#taskRuntimeTransactionDepth += 1;
+	}
+
+	commitTaskRuntimeTransaction(): void {
+		if (this.#taskRuntimeTransactionDepth === 0) return;
+		this.#taskRuntimeTransactionDepth -= 1;
+		if (this.#taskRuntimeTransactionDepth === 0) this.taskRuntimeRegistry.commitPendingReplacementAborts();
+	}
+
+	rollbackTaskRuntimeTransaction(checkpoint: TaskRuntimeCheckpoint): void {
+		const outermost = this.#taskRuntimeTransactionDepth <= 1;
+		if (this.#taskRuntimeTransactionDepth > 0) this.#taskRuntimeTransactionDepth -= 1;
+		this.taskRuntimeRegistry.restore(checkpoint);
+		if (outermost) this.taskRuntimeRegistry.abortPendingReplacementAborts();
+	}
+
 	/**
 	 * Reconcile the selectable set with the loaded extensions. Suspending a
 	 * source deactivates its runtimes and aborts their live lifetimes, so a
 	 * running remote task cannot keep spending after the user unloads the
 	 * extension. Other sources keep their registrations and in-flight work.
 	 */
-	checkpointTaskRuntimes(): TaskRuntimeCheckpoint {
-		return this.taskRuntimeRegistry.checkpoint();
-	}
-
-	restoreTaskRuntimes(checkpoint: TaskRuntimeCheckpoint): void {
-		this.taskRuntimeRegistry.restore(checkpoint);
-	}
-
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
 		this.taskRuntimeRegistry.setActiveForOwners(owner => activeSources.has(owner));
 		for (const { runtime, sourceId } of this.taskRuntimeRegistrations) {
@@ -334,8 +352,16 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		return this.runtime.checkpointTaskRuntimes();
 	}
 
-	restoreTaskRuntimes(checkpoint: TaskRuntimeCheckpoint): void {
-		this.runtime.restoreTaskRuntimes(checkpoint);
+	beginTaskRuntimeTransaction(): void {
+		this.runtime.beginTaskRuntimeTransaction();
+	}
+
+	commitTaskRuntimeTransaction(): void {
+		this.runtime.commitTaskRuntimeTransaction();
+	}
+
+	rollbackTaskRuntimeTransaction(checkpoint: TaskRuntimeCheckpoint): void {
+		this.runtime.rollbackTaskRuntimeTransaction(checkpoint);
 	}
 
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
@@ -653,10 +679,12 @@ async function runExtensionFactory(
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
 	const taskRuntimeRegistrationsCheckpoint = [...(runtime.taskRuntimeRegistrations ?? [])];
+	runtime.beginTaskRuntimeTransaction?.();
 	const taskRuntimeRegistryCheckpoint = runtime.checkpointTaskRuntimes?.();
 
 	try {
 		await factory(api);
+		runtime.commitTaskRuntimeTransaction?.();
 	} catch (error) {
 		runtime.pendingProviderRegistrations.splice(
 			0,
@@ -677,7 +705,9 @@ async function runExtensionFactory(
 				if (checkpointRuntimes.has(added.runtime)) continue;
 				runtime.unregisterTaskRuntime(added.runtime.id, added.sourceId);
 			}
-			if (taskRuntimeRegistryCheckpoint) runtime.restoreTaskRuntimes?.(taskRuntimeRegistryCheckpoint);
+			if (taskRuntimeRegistryCheckpoint) {
+				runtime.rollbackTaskRuntimeTransaction?.(taskRuntimeRegistryCheckpoint);
+			}
 			taskRuntimeRegistrations.splice(0, taskRuntimeRegistrations.length, ...taskRuntimeRegistrationsCheckpoint);
 		}
 		throw error;

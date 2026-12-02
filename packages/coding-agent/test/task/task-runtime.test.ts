@@ -379,6 +379,108 @@ describe("task runtime registry", () => {
 		expect(runtime.taskRuntimeRegistrations.map(entry => entry.runtime.id)).toEqual(["suspended", "active"]);
 	});
 
+	it("keeps an active runtime and its live handle when a same-id factory fails", async () => {
+		const activeAgent: AgentDefinition = { ...EXTERNAL_AGENT, runtime: "active-runtime" };
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [activeAgent],
+			projectAgentsDir: null,
+		});
+		const extension = new ExtensionRuntime();
+		const started = Promise.withResolvers<{ agentId: string; signal: AbortSignal }>();
+		const release = Promise.withResolvers<void>();
+		const activeRuntime = fakeRuntime({
+			id: "active-runtime",
+			onSpawn: request => started.resolve({ agentId: request.agentId, signal: request.signal }),
+			onRun: async () => {
+				await release.promise;
+				return { outcome: "completed", output: "done" };
+			},
+			onDeliver: async () => ({ outcome: "injected" }),
+		});
+		await loadExtensionFromFactory(
+			pi => pi.registerTaskRuntime(activeRuntime),
+			"/tmp",
+			new EventBus(),
+			extension,
+			"ext-active",
+		);
+		const before = extension.taskRuntimeRegistry.binding("active-runtime");
+		if (!before) throw new Error("active runtime must register");
+		const sess = Object.assign(session({}, [activeAgent]), {
+			getSessionId: () => "session-active",
+			getAgentId: () => "Main",
+			taskRuntimeRegistry: extension.taskRuntimeRegistry,
+		});
+		const running = runStructuredSubagent({
+			session: sess,
+			invocationKind: "task",
+			assignment: "stay active",
+			agent: "remote",
+			keepAlive: false,
+		});
+		const run = await started.promise;
+		try {
+			await expect(
+				loadExtensionFromFactory(
+					pi => {
+						pi.registerTaskRuntime(fakeRuntime({ id: "active-runtime" }));
+						throw new Error("late replacement failed");
+					},
+					"/tmp",
+					new EventBus(),
+					extension,
+					"ext-active",
+				),
+			).rejects.toThrow(/late replacement failed/);
+			expect(run.signal.aborted).toBe(false);
+			const after = extension.taskRuntimeRegistry.binding("active-runtime");
+			expect(after).toMatchObject({
+				runtime: activeRuntime,
+				generation: before.generation,
+				signal: before.signal,
+			});
+			const live = getLiveExternalAgent(run.agentId);
+			expect(live).toBeDefined();
+			await expect(live?.deliver({ from: "Main", body: "still there" }, "aside")).resolves.toEqual({
+				outcome: "injected",
+			});
+		} finally {
+			release.resolve();
+			await running;
+		}
+	});
+
+	it("aborts a replaced runtime exactly once when the factory commits", async () => {
+		const extension = new ExtensionRuntime();
+		await loadExtensionFromFactory(
+			pi => pi.registerTaskRuntime(fakeRuntime({ id: "replace-me" })),
+			"/tmp",
+			new EventBus(),
+			extension,
+			"ext-replace",
+		);
+		const before = extension.taskRuntimeRegistry.binding("replace-me");
+		if (!before) throw new Error("runtime must register");
+		let aborts = 0;
+		before.signal.addEventListener("abort", () => {
+			aborts += 1;
+		});
+		const replacement = fakeRuntime({ id: "replace-me" });
+		await loadExtensionFromFactory(
+			pi => pi.registerTaskRuntime(replacement),
+			"/tmp",
+			new EventBus(),
+			extension,
+			"ext-replace",
+		);
+		expect(aborts).toBe(1);
+		expect(before.signal.aborted).toBe(true);
+		const after = extension.taskRuntimeRegistry.binding("replace-me");
+		expect(after?.runtime).toBe(replacement);
+		expect(after?.generation).toBeGreaterThan(before.generation);
+		expect(after?.signal.aborted).toBe(false);
+	});
+
 	it("disposes an unloaded session runtime once and not again at teardown", async () => {
 		const runtime = new ExtensionRuntime();
 		let disposeCalls = 0;
