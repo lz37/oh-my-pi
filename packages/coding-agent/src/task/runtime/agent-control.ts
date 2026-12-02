@@ -6,6 +6,7 @@
  * the live task tree at every invocation, so hiding or renaming a tool can
  * never widen what a remote agent may do.
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import { AGENT_KILL_LABEL } from "../../session/messages";
 import { cancelAgentRegistration } from "../../async/job-control";
 import type { ToolSession } from "../../tools";
@@ -186,12 +187,24 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			}
 			const target = request.agentId?.trim();
 			const body = request.message?.trim();
+			const mode = request.mode;
 			if (!target) return { outcome: "rejected", error: "agent_send requires an agentId." };
 			if (!body) return { outcome: "rejected", error: "agent_send requires a non-empty message." };
+			if (mode !== undefined && mode !== "steer" && mode !== "aside" && mode !== "followUp") {
+				return {
+					outcome: "rejected",
+					error: 'agent_send mode must be "steer", "aside", or "followUp".',
+				};
+			}
 			try {
 				assertInScope(target);
 				if (target === selfId) return { outcome: "rejected", error: "Cannot message yourself." };
-				const receipt = await IrcBus.global().send({ from: selfId, to: target, body });
+				const receipt = await IrcBus.global().send({
+					from: selfId,
+					to: target,
+					body,
+					...(mode ? { deliveryMode: mode } : {}),
+				});
 				return receipt.outcome === "failed"
 					? { outcome: "rejected", error: receipt.error }
 					: { outcome: "injected" };
@@ -232,7 +245,10 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			if (!target) throw new TaskRuntimeError("preflight", "agent_cancel requires an agentId.");
 			assertInScope(target);
 			if (target === selfId) throw new TaskRuntimeError("preflight", "Cannot cancel yourself.");
-			return cancelAgentRegistration(session, selfId, target, AGENT_KILL_LABEL);
+			const reason = request.reason?.trim().slice(0, 200);
+			if (reason) logger.debug("agent_cancel requested with a diagnostic reason", { target, reason });
+			const outcome = await cancelAgentRegistration(session, selfId, target, AGENT_KILL_LABEL);
+			return reason ? { ...outcome, message: `${outcome.message} Reason: ${reason}` } : outcome;
 		},
 		async status(request: { agentId: string }) {
 			assertLive();

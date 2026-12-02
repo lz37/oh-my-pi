@@ -40,6 +40,20 @@ const NATIVE_RUNTIME: TaskRuntime = Object.freeze({
 interface RegisteredRuntime {
 	readonly runtime: TaskRuntime;
 	readonly owner: string;
+	/** Registration generation, bumped whenever the owner replaces or re-enables the runtime. */
+	readonly generation: number;
+	/** False while the owning extension is still suspended. */
+	active: boolean;
+	/** Aborted when the runtime is unloaded or its extension is suspended. */
+	lifetime: AbortController;
+}
+
+/** One immutable view of a live registration. */
+export interface TaskRuntimeBinding {
+	readonly runtime: TaskRuntime;
+	readonly owner: string;
+	readonly generation: number;
+	readonly signal: AbortSignal;
 }
 
 /** Validate the static shape of a runtime before it can be selected. */
@@ -145,9 +159,16 @@ export class TaskRuntimeRegistry {
 	}
 
 	readonly #runtimes = new Map<string, RegisteredRuntime>();
+	#nextGeneration = 1;
 
 	constructor() {
-		this.#runtimes.set(OMP_TASK_RUNTIME_ID, { runtime: NATIVE_RUNTIME, owner: CORE_OWNER });
+		this.#runtimes.set(OMP_TASK_RUNTIME_ID, {
+			runtime: NATIVE_RUNTIME,
+			owner: CORE_OWNER,
+			generation: this.#nextGeneration++,
+			active: true,
+			lifetime: new AbortController(),
+		});
 	}
 
 	/** Register or replace a runtime. Built-in ids are reserved. */
@@ -170,7 +191,14 @@ export class TaskRuntimeRegistry {
 				`Runtime id "${runtime.id}" is already registered by ${existing.owner}; a different owner cannot replace it.`,
 			);
 		}
-		this.#runtimes.set(runtime.id, { runtime, owner });
+		existing?.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${runtime.id}" was replaced.`));
+		this.#runtimes.set(runtime.id, {
+			runtime,
+			owner,
+			generation: this.#nextGeneration++,
+			active: true,
+			lifetime: new AbortController(),
+		});
 	}
 
 	/** Remove `id` when `owner` registered it (core ids cannot be removed). */
@@ -178,7 +206,44 @@ export class TaskRuntimeRegistry {
 		const existing = this.#runtimes.get(id);
 		if (!existing || existing.owner === CORE_OWNER || existing.owner !== owner) return false;
 		this.#runtimes.delete(id);
+		existing.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${id}" was unloaded.`));
 		return true;
+	}
+
+	/**
+	 * Mark every extension registration active or inactive by owner. Suspending
+	 * aborts that registration's lifetime, so in-flight spawns and control-plane
+	 * children start no new work; re-enabling starts a fresh lifetime/generation.
+	 */
+	setActiveForOwners(isActive: (owner: string) => boolean): void {
+		for (const entry of this.#runtimes.values()) {
+			if (entry.owner === CORE_OWNER) continue;
+			const active = isActive(entry.owner);
+			if (entry.active === active) continue;
+			entry.active = active;
+			if (!active) {
+				entry.lifetime.abort(
+					new TaskRuntimeError(
+						"unsupported",
+						`Task runtime "${entry.runtime.id}" was suspended by its extension.`,
+					),
+				);
+			} else {
+				entry.lifetime = new AbortController();
+			}
+		}
+	}
+
+	/** Snapshot of a live registration, including the lifetime its holders must observe. */
+	binding(id: string): TaskRuntimeBinding | undefined {
+		const entry = this.#runtimes.get(id);
+		if (!entry?.active) return undefined;
+		return {
+			runtime: entry.runtime,
+			owner: entry.owner,
+			generation: entry.generation,
+			signal: entry.lifetime.signal,
+		};
 	}
 
 	/** Remove every extension registration, keeping core runtimes; returns them for disposal. */
@@ -188,12 +253,13 @@ export class TaskRuntimeRegistry {
 			if (entry.owner === CORE_OWNER) continue;
 			removed.push(entry.runtime);
 			this.#runtimes.delete(id);
+			entry.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${id}" was unloaded.`));
 		}
 		return removed;
 	}
 
 	get(id: string): TaskRuntime | undefined {
-		return this.#runtimes.get(id)?.runtime;
+		return this.binding(id)?.runtime;
 	}
 
 	require(id: string): TaskRuntime {
@@ -209,15 +275,15 @@ export class TaskRuntimeRegistry {
 	}
 
 	has(id: string): boolean {
-		return this.#runtimes.has(id);
+		return this.binding(id) !== undefined;
 	}
 
 	list(): readonly TaskRuntime[] {
-		return [...this.#runtimes.values()].map(entry => entry.runtime);
+		return [...this.#runtimes.values()].filter(entry => entry.active).map(entry => entry.runtime);
 	}
 
 	/** Registered ids in registration order (native first). */
 	ids(): readonly string[] {
-		return [...this.#runtimes.keys()];
+		return [...this.#runtimes.entries()].filter(([, entry]) => entry.active).map(([id]) => id);
 	}
 }

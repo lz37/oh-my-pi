@@ -57,6 +57,8 @@ export interface ExternalRuntimeRunOptions {
 	 * in-flight waits close with the runtime.
 	 */
 	readonly lifetime?: AbortController;
+	/** Called once the runtime admitted the spawn and its live handle is registered. */
+	readonly onAdmitted?: () => void;
 	/** Cooperative cancel grace before the driver settles a stalled runtime; tests shorten it. */
 	readonly cancelGraceMs?: number;
 	/** Per-step bound on `cancel` then `dispose` during retirement; tests shorten it. */
@@ -239,7 +241,14 @@ function postHocStructuredOutput(
 export async function runExternalSubagent(options: ExternalRuntimeRunOptions): Promise<SingleResult> {
 	const { request, policy, id, artifactsDir } = options;
 	const registry = request.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global();
-	const runtime = registry.require(policy.runtimeId);
+	const binding = registry.binding(policy.runtimeId);
+	if (!binding || binding.generation !== policy.runtimeGeneration) {
+		throw new TaskRuntimeError(
+			"cancelled",
+			`Task runtime "${policy.runtimeId}" changed or was unloaded after this spawn was admitted.`,
+		);
+	}
+	const runtime = binding.runtime;
 	const startedAt = Date.now();
 	const prompt = externalPrompt(request);
 	const assignment = request.assignment.trim();
@@ -265,6 +274,9 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		if (request.signal.aborted) abort("Cancelled before start");
 		else request.signal.addEventListener("abort", onParentAbort, { once: true });
 	}
+	const onRuntimeRevoked = () => stopRuntime("Task runtime was suspended or unloaded");
+	if (policy.runtimeSignal.aborted) abort("Task runtime was suspended or unloaded");
+	else policy.runtimeSignal.addEventListener("abort", onRuntimeRevoked, { once: true });
 	const timer =
 		options.maxRuntimeMs > 0
 			? setTimeout(
@@ -307,6 +319,9 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			// running without having emitted a `running` edge yet: never reap it.
 			if (status === "running" || status === "starting" || handle?.isRunning === true) {
 				if (ref) AgentRegistry.global().setStatus(id, "running", ref);
+				// A late idle edge is not proof of idleness: keep the TTL alive and
+				// wait for the genuine idle edge that follows this work.
+				scheduleIdleTtl();
 				return;
 			}
 			void disposeExternal("Idle TTL elapsed");
@@ -371,6 +386,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		if (!controller.signal.aborted) controller.abort();
 		clearIdleTimer();
 		request.signal?.removeEventListener("abort", onParentAbort);
+		policy.runtimeSignal.removeEventListener("abort", onRuntimeRevoked);
 		releaseLive?.();
 		if (ref) {
 			AgentRegistry.global().unregister(id, ref);
@@ -651,6 +667,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			},
 			dispose: reason => disposeExternal(reason),
 		});
+		options.onAdmitted?.();
 		const turnPromise = handle.runTurn({ prompt, turn: "initial", signal: controller.signal });
 		const turnAbort = abortRace(controller.signal, cancelGraceMs);
 		try {

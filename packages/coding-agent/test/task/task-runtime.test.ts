@@ -31,10 +31,12 @@ import {
 	type TaskRuntimeTurnResult,
 } from "@oh-my-pi/pi-coding-agent/task/runtime/types";
 import {
+	invalidModelSelectorReason,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import * as identityModule from "@oh-my-pi/pi-coding-agent/thread/identity";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
@@ -414,6 +416,35 @@ describe("external runtime policy", () => {
 		expect(policy.runtimeModel).toBe("vendor/model-a");
 	});
 
+	it("lets a remote runtime accept an opaque model id outside OMP grammar", () => {
+		const settings = Settings.isolated({ "task.perCallModel": "on" });
+		expect(
+			invalidModelSelectorReason("gemini-3-flash", "Task", {
+				settings,
+				invocationKind: "task",
+				opaqueSelector: true,
+			}),
+		).toBeUndefined();
+		expect(
+			invalidModelSelectorReason("gemini-3-flash", "Task", {
+				settings,
+				invocationKind: "task",
+				opaqueSelector: false,
+			}),
+		).toMatch(/invalid `model` value/);
+	});
+
+	it("rejects an external runtime hosted on a subagent worker thread", async () => {
+		TaskRuntimeRegistry.global().register(fakeRuntime({ id: "fake" }), "ext");
+		const main = vi.spyOn(identityModule, "isMainThread").mockReturnValue(false);
+		try {
+			await expect(resolveEffectiveSubagentPolicy(request())).rejects.toThrow(/worker thread/);
+		} finally {
+			main.mockReturnValue(true);
+		}
+		await expect(resolveEffectiveSubagentPolicy(request())).resolves.toMatchObject({ external: true });
+	});
+
 	it("fails loud when the runtime declares modelSelection none", async () => {
 		TaskRuntimeRegistry.global().register(
 			fakeRuntime({ id: "fake", caps: capabilities({ modelSelection: "none" }) }),
@@ -455,7 +486,7 @@ describe("external runtime policy", () => {
 		).resolves.toMatchObject({ external: false });
 	});
 
-	it("rejects project-level executable runtime selection", async () => {
+	it("rejects project frontmatter and ignores project overrides/profiles", async () => {
 		TaskRuntimeRegistry.global().register(fakeRuntime({ id: "fake" }), "ext");
 		await expect(
 			resolveEffectiveSubagentPolicy(
@@ -466,13 +497,34 @@ describe("external runtime policy", () => {
 			),
 		).rejects.toThrow(/Project agent .* cannot declare external runtime/);
 
-		const settings = Settings.isolated({ "task.agentRuntimeOverrides": { remote: "fake" } });
-		vi.spyOn(settings, "getProvenance").mockReturnValue("project");
-		const projectSession = session();
-		projectSession.settings = settings;
-		await expect(
-			resolveEffectiveSubagentPolicy(request({ session: projectSession, agent: "remote" })),
-		).rejects.toThrow(/project-scoped and cannot select external runtime/);
+		// Real layer provenance: a repository settings file must not route a
+		// native agent to an executable external runtime.
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-project-runtime-"));
+		try {
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, "agent");
+			await fs.mkdir(path.join(cwd, ".omp"), { recursive: true });
+			await fs.mkdir(agentDir, { recursive: true });
+			await fs.writeFile(
+				path.join(cwd, ".omp", "config.yml"),
+				"task:\n  agentRuntimeOverrides:\n    worker: fake\n  runtimes:\n    project-only:\n      type: fake\n",
+			);
+			const layered = await Settings.loadIsolated({ cwd, agentDir });
+			const projectSession = session({}, [NATIVE_AGENT]);
+			projectSession.settings = layered;
+			const policy = await resolveEffectiveSubagentPolicy(request({ session: projectSession, agent: "worker" }));
+			expect(policy.external).toBe(false);
+			expect(policy.runtimeId).toBe("omp");
+
+			const profileAgent: AgentDefinition = { ...NATIVE_AGENT, name: "profile-agent", runtime: "project-only" };
+			const profileSession = session({}, [profileAgent]);
+			profileSession.settings = layered;
+			await expect(
+				resolveEffectiveSubagentPolicy(request({ session: profileSession, agent: "profile-agent" })),
+			).rejects.toThrow(/Unknown task runtime "project-only"/);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
 
 		const userPolicy = await resolveEffectiveSubagentPolicy(
 			request({
@@ -481,14 +533,6 @@ describe("external runtime policy", () => {
 			}),
 		);
 		expect(userPolicy.external).toBe(true);
-
-		const profileSettings = Settings.isolated({ "task.runtimes": { "fake-profile": { type: "fake" } } });
-		vi.spyOn(profileSettings, "getProvenance").mockReturnValue("project");
-		const profileSession = session({}, [{ ...NATIVE_AGENT, name: "profile-agent", runtime: "fake-profile" }]);
-		profileSession.settings = profileSettings;
-		await expect(
-			resolveEffectiveSubagentPolicy(request({ session: profileSession, agent: "profile-agent" })),
-		).rejects.toThrow(/task\.runtimes must be defined in user config/);
 	});
 
 	it("rejects an agent already in the carried ancestry", async () => {
@@ -903,6 +947,53 @@ describe("external runtime driver", () => {
 		expect(disposedSettled).toBe(false);
 		await disposed.promise;
 		expect(disposedSettled).toBe(true);
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("settles an in-flight turn when the runtime registration is suspended", async () => {
+		const started = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: () => started.resolve(),
+				onRun: async (_emit, signal) => {
+					await new Promise<void>(resolve => {
+						if (signal.aborted) resolve();
+						else signal.addEventListener("abort", () => resolve(), { once: true });
+					});
+					return { outcome: "cancelled", output: "", error: "suspended by test" };
+				},
+			}),
+			"ext",
+		);
+		const policy = await resolveEffectiveSubagentPolicy(request());
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-suspend-"));
+		const running = runExternalSubagent({
+			request: request({ keepAlive: false }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			cancelGraceMs: 5,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		await started.promise;
+		TaskRuntimeRegistry.global().setActiveForOwners(() => false);
+		const settled = await running;
+		expect(settled.aborted).toBe(true);
+		expect(settled.exitCode).toBe(1);
+		expect(settled.abortReason).toMatch(/suspended|unloaded/);
 		await fs.rm(artifactsDir, { recursive: true, force: true });
 	});
 
@@ -1416,6 +1507,8 @@ describe("remote native dispatch", () => {
 		const dispatched = Promise.withResolvers<executorModule.ExecutorOptions>();
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			dispatched.resolve(options);
+			// The real executor admits the child after registering its ref.
+			options.onAgentRegistered?.();
 			return {
 				index: 0,
 				id: "Child",
@@ -1459,6 +1552,71 @@ describe("remote native dispatch", () => {
 			expect(options.taskDepth).toBe(1);
 			expect(options.externalOrigin).toBe(true);
 			expect(options.agentAncestry).toContain("remote");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("holds spawned until the executor registers the native child", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [NATIVE_AGENT, EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		const dispatched = Promise.withResolvers<executorModule.ExecutorOptions>();
+		let registered: (() => void) | undefined;
+		const executorResult = Promise.withResolvers<Awaited<ReturnType<typeof runStructuredSubagent>>["result"]>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(options => {
+			dispatched.resolve(options);
+			registered = options.onAgentRegistered;
+			return executorResult.promise;
+		});
+		let childResolved = false;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onRun: async (_emit, _signal, spawnRequest) => {
+					await spawnRequest.host.agents.task({ agent: "worker", task: "child work" }).then(() => {
+						childResolved = true;
+					});
+					return { outcome: "completed", output: "done" };
+				},
+			}),
+			"ext",
+		);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-admission-"));
+		const sess = Object.assign(session({}, [NATIVE_AGENT, EXTERNAL_AGENT]), {
+			getSessionFile: () => path.join(root, "session.jsonl"),
+		});
+		try {
+			const running = runStructuredSubagent({
+				session: sess,
+				invocationKind: "task",
+				assignment: "Do remote work.",
+				agent: "remote",
+				keepAlive: false,
+			});
+			await dispatched.promise;
+			await Bun.sleep(10);
+			expect(childResolved).toBe(false);
+			expect(registered).toBeDefined();
+			registered?.();
+			await Bun.sleep(10);
+			expect(childResolved).toBe(true);
+			executorResult.resolve({
+				index: 0,
+				id: "Child",
+				agent: "worker",
+				agentSource: "user",
+				task: "child work",
+				exitCode: 0,
+				output: "ok",
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 0,
+				requests: 0,
+			});
+			const settled = await running;
+			expect(settled.result.exitCode).toBe(0);
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}
@@ -1541,7 +1699,16 @@ describe("remote native dispatch", () => {
 				// The gateway check sees a native agent; the child's own policy
 				// resolution (below) reloads settings and sees the external override.
 				const native = TaskRuntimeRegistry.global().require("omp");
-				return { runtime: native, runtimeId: native.id, external: false, capabilities: native.capabilities };
+				const binding = TaskRuntimeRegistry.global().binding(native.id);
+				if (!binding) throw new Error("the native runtime must stay registered");
+				return {
+					runtime: native,
+					runtimeId: native.id,
+					external: false,
+					capabilities: native.capabilities,
+					runtimeGeneration: binding.generation,
+					runtimeSignal: binding.signal,
+				};
 			}
 			return realSelection(settings, agent, registry);
 		});
@@ -1727,6 +1894,65 @@ describe("agent-control plane", () => {
 		releaseSibling();
 	});
 
+	it("forwards a requested delivery mode and keeps a cancel reason in its result", async () => {
+		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
+		AgentRegistry.global().register({
+			id: "Sibling",
+			displayName: "Sibling",
+			kind: "sub",
+			parentId: "Parent",
+			session: null,
+		});
+		AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "Remote",
+			kind: "sub",
+			parentId: "Parent",
+			session: null,
+		});
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "Child",
+			kind: "sub",
+			parentId: "Remote",
+			session: null,
+		});
+		const modes: string[] = [];
+		const releaseSibling = registerLiveExternalAgent({
+			agentId: "Sibling",
+			runtimeId: "fake",
+			handle: {} as never,
+			deliver: async (_message, mode) => {
+				modes.push(mode);
+				return { outcome: "injected" };
+			},
+			dispose: async () => {},
+		});
+		const disposeReasons: (string | undefined)[] = [];
+		const releaseChild = registerLiveExternalAgent({
+			agentId: "Child",
+			runtimeId: "fake",
+			handle: {} as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async reason => {
+				disposeReasons.push(reason);
+			},
+		});
+		const { control } = controlFor("Remote", "Parent");
+		await expect(control.send({ agentId: "Sibling", message: "hi", mode: "steer" })).resolves.toMatchObject({
+			outcome: "injected",
+		});
+		expect(modes).toEqual(["steer"]);
+		await expect(control.send({ agentId: "Sibling", message: "hi", mode: "bogus" as never })).resolves.toMatchObject({
+			outcome: "rejected",
+		});
+		const cancelled = await control.cancel({ agentId: "Child", reason: "operator stop" });
+		expect(cancelled.message).toContain("operator stop");
+		expect(disposeReasons).toHaveLength(1);
+		releaseSibling();
+		releaseChild();
+	});
+
 	it("does not let a caller widen scope by naming another runtime", async () => {
 		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
 		AgentRegistry.global().register({ id: "Other", displayName: "Other", kind: "main", session: null });
@@ -1879,6 +2105,32 @@ describe("OMP -> external delivery", () => {
 		expect(receipt.outcome).toBe("injected");
 		expect(delivered).toEqual([{ body: "status?", mode: "aside" }]);
 		release();
+	});
+});
+
+describe("task tool external model validation", () => {
+	it("dispatches an opaque remote model id instead of rejecting it as an OMP selector", async () => {
+		let dispatchedModel: string | undefined;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: spawn => {
+					dispatchedModel = spawn.runtimeModel;
+				},
+			}),
+			"ext",
+		);
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		const tool = await TaskTool.create(session({ "task.perCallModel": "on" }, [EXTERNAL_AGENT]));
+		const result = await tool.execute(
+			"tc-external-model",
+			{ agent: "remote", task: "Do the remote work.", model: "gemini-3-flash" },
+			new AbortController().signal,
+		);
+		expect(dispatchedModel).toBe("gemini-3-flash");
+		expect(result.content.some(part => part.type === "text" && /invalid `model`/.test(part.text))).toBe(false);
 	});
 });
 

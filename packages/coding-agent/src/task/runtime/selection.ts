@@ -32,6 +32,10 @@ export interface ResolvedTaskRuntimeSelection {
 	readonly runtimeModel?: string;
 	readonly external: boolean;
 	readonly capabilities: TaskRuntimeCapabilities;
+	/** Registration generation this selection was resolved against. */
+	readonly runtimeGeneration: number;
+	/** Aborted when the registration is unloaded, replaced, or suspended. */
+	readonly runtimeSignal: AbortSignal;
 }
 
 function normalizeName(value: unknown): string | undefined {
@@ -93,52 +97,54 @@ export function resolveTaskRuntimeSelection(
 	agent: AgentDefinition,
 	registry: TaskRuntimeRegistry = TaskRuntimeRegistry.global(),
 ): ResolvedTaskRuntimeSelection & { overrideModel?: string } {
-	const profiles = normalizeTaskRuntimeProfiles(cfgTaskRuntimes.get(settings));
-	const overrides = normalizeAgentRuntimeOverrides(cfgTaskAgentRuntimeOverrides.get(settings));
+	// Executable configuration comes only from the operator layers. The merged
+	// view deep-merges project entries under an overlay/runtime value, so
+	// `getProvenance` can blame the overlay for a project-contributed command.
+	// The authority view excludes every project layer outright.
+	const authority = settings.grantAuthority();
+	const profiles = normalizeTaskRuntimeProfiles(cfgTaskRuntimes.get(authority));
+	const overrides = normalizeAgentRuntimeOverrides(cfgTaskAgentRuntimeOverrides.get(authority));
 	const override = overrides[agent.name];
 	const overrideName = typeof override === "string" ? override : override?.runtime;
 	const overrideModel = typeof override === "object" && override ? normalizeName(override.model) : undefined;
 	const configuredName = overrideName ?? normalizeName(agent.runtime);
 
 	if (!configuredName || configuredName === OMP_TASK_RUNTIME_ID) {
-		const runtime = registry.require(OMP_TASK_RUNTIME_ID);
+		const binding = registry.binding(OMP_TASK_RUNTIME_ID);
+		if (!binding) throw new TaskRuntimeError("preflight", 'The built-in "omp" task runtime is not registered.');
 		return {
-			runtime,
-			runtimeId: runtime.id,
+			runtime: binding.runtime,
+			runtimeId: binding.runtime.id,
 			external: false,
-			capabilities: runtime.capabilities,
+			capabilities: binding.runtime.capabilities,
+			runtimeGeneration: binding.generation,
+			runtimeSignal: binding.signal,
 			...(overrideModel ? { overrideModel } : {}),
 		};
 	}
 
-	// Executable profiles are user-level configuration. A project layer that
-	// defines any profile is rejected wholesale rather than trusting part of it.
-	if (Object.hasOwn(profiles, configuredName) && settings.getProvenance(cfgTaskRuntimes) === "project") {
+	const { runtime, profile } = resolveRuntimeName(configuredName, profiles, registry);
+	const binding = registry.binding(runtime.id);
+	if (!binding) {
 		throw new TaskRuntimeError(
 			"preflight",
-			"task.runtimes must be defined in user config: project settings cannot define or override executable task runtimes.",
+			`Task runtime "${runtime.id}" is registered but inactive; load the extension that provides it.`,
 		);
 	}
-
-	const { runtime, profile } = resolveRuntimeName(configuredName, profiles, registry);
 	const selection = {
 		runtime,
 		runtimeId: runtime.id,
 		profile,
 		external: runtime.kind === "external",
 		capabilities: runtime.capabilities,
+		runtimeGeneration: binding.generation,
+		runtimeSignal: binding.signal,
 		...(overrideModel ? { overrideModel } : {}),
 	};
 	if (!selection.external) return selection;
-	// Executable runtime selection is operator configuration. A project layer
-	// must not route an agent (through overrides or its own frontmatter) to an
-	// external runtime with tools OMP cannot restrict.
-	if (override !== undefined && settings.getProvenance(cfgTaskAgentRuntimeOverrides) === "project") {
-		throw new TaskRuntimeError(
-			"preflight",
-			`task.agentRuntimeOverrides is project-scoped and cannot select external runtime "${selection.runtimeId}" for agent "${agent.name}"; configure runtimes in user config.`,
-		);
-	}
+	// Executable runtime selection is operator configuration. The authority view
+	// already dropped project overrides/profiles; a project agent may still
+	// declare its own external runtime in frontmatter, which is rejected here.
 	if (overrideName === undefined && agent.source === "project" && normalizeName(agent.runtime)) {
 		throw new TaskRuntimeError(
 			"preflight",

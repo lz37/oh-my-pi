@@ -180,11 +180,19 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		}
 	}
 
-	/** Rebuild the selectable set from the loaded extensions that are not suspended. */
+	/**
+	 * Reconcile the selectable set with the loaded extensions. Suspending a
+	 * source deactivates its runtimes and aborts their live lifetimes, so a
+	 * running remote task cannot keep spending after the user unloads the
+	 * extension. Other sources keep their registrations and in-flight work.
+	 */
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
-		this.taskRuntimeRegistry.clearExtensions();
+		this.taskRuntimeRegistry.setActiveForOwners(owner => activeSources.has(owner));
 		for (const { runtime, sourceId } of this.taskRuntimeRegistrations) {
-			if (activeSources.has(sourceId)) this.taskRuntimeRegistry.register(runtime, sourceId);
+			if (!activeSources.has(sourceId)) continue;
+			const binding = this.taskRuntimeRegistry.binding(runtime.id);
+			if (binding?.owner === sourceId && binding.runtime === runtime) continue;
+			this.taskRuntimeRegistry.register(runtime, sourceId);
 		}
 		// Suspended runtimes stay in #sessionTaskRuntimes so they can resume and
 		// so session teardown still disposes them; unloaded ones are disposed above.

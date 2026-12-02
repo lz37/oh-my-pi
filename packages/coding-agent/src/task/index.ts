@@ -331,6 +331,7 @@ function validateSpawnParams(
 	batchEnabled: boolean,
 	stepsEnabled: boolean,
 	settings: Settings,
+	isExternalModelAgent?: (agentName?: string) => boolean,
 ): string | undefined {
 	const tasks = params.tasks;
 	if (batchEnabled && tasks !== undefined) {
@@ -350,7 +351,7 @@ function validateSpawnParams(
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
 			if (effortError) return effortError;
-			const modelError = validateModel(item, label, settings);
+			const modelError = validateModel(item, label, settings, isExternalModelAgent);
 			if (modelError) return modelError;
 		}
 		const seen = new Map<string, string>();
@@ -375,12 +376,21 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateModel(params, "The call", settings)
+		validateModel(params, "The call", settings, isExternalModelAgent)
 	);
 }
 
-function validateModel(item: TaskItem | TaskParams, label: string, settings: Settings): string | undefined {
-	return invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
+function validateModel(
+	item: TaskItem | TaskParams,
+	label: string,
+	settings: Settings,
+	isExternalModelAgent?: (agentName?: string) => boolean,
+): string | undefined {
+	return invalidModelSelectorReason(item.model, label, {
+		settings,
+		invocationKind: "task",
+		opaqueSelector: isExternalModelAgent?.(item.agent?.trim()) === true,
+	});
 }
 
 function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
@@ -488,10 +498,12 @@ function planSpawns(
 	stepsEnabled: boolean,
 	defaultAgent: string,
 	settings: Settings,
+	isExternalModelAgent?: (agentName?: string) => boolean,
 ): SpawnPlan | string {
 	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
 	const error =
-		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
+		validateShapeParams(batchEnabled, params) ??
+		validateSpawnParams(params, batchEnabled, stepsEnabled, settings, isExternalModelAgent);
 	if (error) return error;
 	const items = resolveSpawnItems(params);
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
@@ -848,6 +860,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				cfgTaskSteps.get(this.session.settings),
 				this.#defaultAgent(),
 				this.session.settings,
+				agent => this.#isExternalModelAgent(agent),
 			);
 			return typeof plan === "string" ? undefined : plan.spawns;
 		},
@@ -999,6 +1012,24 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return resolveSpawnPolicy(this.session.getSessionSpawns()).defaultAgent;
 	}
 
+	/** Validation hint only: whether `agentName` selects an external runtime, whose model ids are opaque. */
+	#isExternalModelAgent(agentName?: string): boolean {
+		const name = agentName?.trim() || this.#defaultAgent();
+		const target =
+			this.#discoveredAgents.find(agent => agent.name === name) ??
+			this.session.getSessionAgents?.().find(agent => agent.name === name);
+		if (!target) return false;
+		try {
+			return resolveTaskRuntimeSelection(
+				this.session.settings,
+				target,
+				this.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global(),
+			).external;
+		} catch {
+			return false;
+		}
+	}
+
 	/** Session-retained id allocator; async ids are claimed before job registration. */
 	#outputManager(): AgentOutputManager {
 		let manager = this.session.agentOutputManager;
@@ -1056,7 +1087,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			const preflight = await this.#resolveSpawnPreflight(spawn);
+			// An external runtime that did not opt into speculation must be
+			// launched only after the call commits: starting it here would run a
+			// discarded item. `speculativeLaunch` is the adaptor's declaration.
+			if (preflight.external && preflight.runtimeCapabilities.speculativeLaunch !== true) return undefined;
+			blocking = preflight.effectiveAgent.blocking === true;
 		} catch {
 			return undefined;
 		}
@@ -1154,6 +1190,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			cfgTaskSteps.get(this.session.settings),
 			defaultAgent,
 			this.session.settings,
+			agent => this.#isExternalModelAgent(agent),
 		);
 		if (typeof plan === "string") {
 			return createTaskModeError(plan);

@@ -96,6 +96,7 @@ import {
 	perCallModelEnabled,
 } from "./settings";
 import { createExternalAgentControl } from "./runtime/agent-control";
+import { isMainThread } from "../thread/identity";
 import { TaskRuntimeRegistry } from "./runtime/registry";
 import { assertExternalFeatureSupport, runExternalSubagent } from "./runtime/external-runner";
 import { allowExternalPlanMode, resolveTaskRuntimeModel, resolveTaskRuntimeSelection } from "./runtime/selection";
@@ -284,6 +285,10 @@ export interface EffectiveSubagentPolicy {
 	runtimeCapabilities: TaskRuntimeCapabilities;
 	/** True when the selected runtime is an extension-provided external runtime. */
 	external: boolean;
+	/** Registration generation the run was admitted against. */
+	runtimeGeneration: number;
+	/** Aborted when the selected registration is unloaded, replaced, or suspended. */
+	runtimeSignal: AbortSignal;
 }
 
 /** Settled child execution plus data needed by the frontends' own rendering. */
@@ -427,11 +432,14 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 export function invalidModelSelectorReason(
 	model: unknown,
 	label: string,
-	gate: { settings: Settings; invocationKind: "task" | "eval" },
+	gate: { settings: Settings; invocationKind: "task" | "eval"; opaqueSelector?: boolean },
 ): string | undefined {
 	if (normalizeModelSelector(model) === undefined) return undefined;
 	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
 	if (disabled) return disabled;
+	// External runtimes select models themselves: a plain `gemini-3-flash`
+	// is an opaque remote id, not a malformed OMP `provider/model` selector.
+	if (gate.opaqueSelector) return undefined;
 	if (
 		typeof model !== "string" ||
 		!/^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/.test(model.trim()) ||
@@ -626,6 +634,12 @@ export async function resolveEffectiveSubagentPolicy(
 		request.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global(),
 	);
 	const external = selection.external;
+	if (external && !isMainThread()) {
+		throw new StructuredSubagentError(
+			"preflight",
+			`External task runtime "${selection.runtimeId}" cannot run on a subagent worker thread; core cannot route its mailbox, cancellation, or live handles across threads. Run the task from the main session.`,
+		);
+	}
 	if (external && (request.externalOrigin === true || request.session.externalOrigin === true)) {
 		throw new StructuredSubagentError(
 			"preflight",
@@ -722,6 +736,8 @@ export async function resolveEffectiveSubagentPolicy(
 		runtimeModel,
 		runtimeCapabilities: selection.capabilities,
 		external,
+		runtimeGeneration: selection.runtimeGeneration,
+		runtimeSignal: selection.runtimeSignal,
 	};
 	if (external) {
 		assertExternalFeatureSupport(
@@ -793,6 +809,28 @@ export async function reserveStructuredSubagentId(
 		new AgentOutputManager(session.getArtifactsDir ?? (() => null), { settings: session.settings });
 	session.agentOutputManager ??= manager;
 	return manager.allocate(sanitizeAgentId(identity?.label) ?? generateTaskName());
+}
+
+/** Reserve a process-global id for an external handle; never overwrite an existing ref. */
+function reserveExternalAgentId(base: string): { id: string; release: () => void } {
+	const registry = AgentRegistry.global();
+	let candidate = base;
+	for (let n = 2; ; n++) {
+		const token = registry.reserveLaunch(candidate);
+		if (token && !registry.get(candidate)) {
+			let released = false;
+			return {
+				id: candidate,
+				release: () => {
+					if (released) return;
+					released = true;
+					registry.releaseLaunch(candidate, token);
+				},
+			};
+		}
+		if (token) registry.releaseLaunch(candidate, token);
+		candidate = `${base}-${n}`;
+	}
 }
 
 interface ArtifactLease {
@@ -921,6 +959,7 @@ function buildExecutorOptions(
 		subagentEventBus: session.subagentEventBus,
 		onProgress: request.onProgress,
 		onToolResult: request.onToolResult,
+		onAgentRegistered: request.onAdmitted,
 		onWakeJob: request.onWakeJob,
 		authStorage: session.authStorage,
 		modelRegistry: session.modelRegistry,
@@ -1132,10 +1171,17 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			? (result: SingleResult) => request.session.recordEvalSubagentUsage?.(result.usage?.output ?? 0)
 			: undefined;
 	try {
-		const id = await reserveStructuredSubagentId(request.session, {
+		let id = await reserveStructuredSubagentId(request.session, {
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
+		// External handles are process-global even though the name allocator is
+		// session-local. Reserve a free global id before dispatch so two remote
+		// sessions cannot both claim `alpha` and silently replace each other.
+		const externalReservation = policy.external ? reserveExternalAgentId(id) : undefined;
+		if (externalReservation) {
+			id = externalReservation.id;
+		}
 		if (!policy.external) await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
@@ -1184,7 +1230,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				].filter((name): name is string => !!name),
 			),
 		];
-		request.onAdmitted?.();
 		if (request.parentAgentId !== undefined && request.signal?.aborted) {
 			throw new StructuredSubagentError("preflight", "Spawn cancelled before dispatch.");
 		}
@@ -1280,6 +1325,10 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					artifactsDir: lease.artifactsDir,
 					agentControl,
 					lifetime,
+					onAdmitted: () => {
+						externalReservation?.release();
+						request.onAdmitted?.();
+					},
 					maxRuntimeMs: Math.max(
 						0,
 						Math.trunc(Number(request.maxRuntimeMs ?? cfgTaskMaxRuntimeMs.get(request.session.settings)) || 0),
@@ -1305,6 +1354,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			}
 		} finally {
 			releaseHold?.();
+			// No-op after successful admission; on a pre-admission failure no ref
+			// exists, so the id must not stay reserved forever.
+			externalReservation?.release();
 		}
 		settled = result;
 		attachStructuredOutputMetadata(result, policy.schema);

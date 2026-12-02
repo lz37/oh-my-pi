@@ -48,8 +48,9 @@ export interface TaskRuntimeCapabilities {
 	cancellation: boolean;
 	/**
 	 * Honest delivery semantics for `write agent://<id>` while a turn runs.
-	 * First-version core does not deliver messages to external handles; the
-	 * flag is part of the contract so an adaptor can declare intent.
+	 * Core delivers to a live external handle through {@link TaskRuntimeHandle.deliverMessage}
+	 * when the runtime implements it; this flag declares how the adaptor treats
+	 * a steer/aside/follow-up mode.
 	 */
 	steering: "mid-turn" | "cancel-and-prompt" | "queue-next-turn" | "none";
 	/** `"none"` means core omits usage entirely instead of reporting a fake zero. */
@@ -204,6 +205,12 @@ export interface TaskRuntimeAgentDeliveryResult {
 export interface TaskRuntimeAgentSendRequest {
 	readonly agentId: string;
 	readonly message: string;
+	/**
+	 * Delivery mode for a live external recipient: `"steer"` interrupts its
+	 * turn, `"aside"` queues a non-interrupting note, `"followUp"` starts the
+	 * next turn. Absent lets the bus choose from the recipient's live state.
+	 */
+	readonly mode?: "steer" | "aside" | "followUp";
 }
 
 export interface TaskRuntimeAgentWaitRequest {
@@ -226,6 +233,8 @@ export interface TaskRuntimeAgentWaitResult {
 
 export interface TaskRuntimeAgentCancelRequest {
 	readonly agentId: string;
+	/** Optional operator/adaptor-supplied diagnostic reason; core maps it to its typed kill label. */
+	readonly reason?: string;
 }
 
 export interface TaskRuntimeAgentCancelResult {

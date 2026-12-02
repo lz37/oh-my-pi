@@ -257,10 +257,10 @@ External runtimes reject unless explicitly supported:
 ## Prompt forwarding
 
 `TaskRuntimeSpawnRequest.prompt` is exactly the task prompt core generates
-from the caller's assignment and plain-text batch context. An adaptor forwards
-that string exactly; it is not a byte-identical copy of any original user
-input, and it never contains OMP system prompts, skills, rules, history,
-context files, or tool schemas.
+from the caller's assignment and plain-text batch context. An adaptor performs
+exact ACP forwarding of that core-generated task prompt; it is not a
+byte-identical copy of the original user input, and it never contains OMP
+system prompts, skills, rules, history, context files, or tool schemas.
 
 ## Safety rules
 
