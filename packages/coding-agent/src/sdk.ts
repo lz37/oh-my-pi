@@ -4071,7 +4071,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createAnnotationsAPI,
 		);
 		// Task runtimes are session-owned executable configuration: rebuild the
-		// selectable set whenever an extension is suspended or resumed.
+		// selectable set whenever an extension is suspended or resumed. A caller
+		// that preloaded the runtime keeps ownership of its lifetime.
+		const ownsTaskRuntimes = !options.preloadedExtensions || restrictToolNames;
+		extensionsResult.runtime.setTaskRuntimeOwnership?.(ownsTaskRuntimes ? "session" : "caller");
 		const syncTaskRuntimes = () =>
 			extensionsResult.runtime.syncTaskRuntimes?.(new Set(extensionRunner.getExtensionPaths()));
 		syncTaskRuntimes();
@@ -5792,7 +5795,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// caller (CLI/ACP) keeps its registrations for the next session that reuses
 		// it; that owner is responsible for the final disposal.
 		session.addDisposer(unsubscribeTaskRuntimeSync);
-		if (!options.preloadedExtensions || restrictToolNames) {
+		if (ownsTaskRuntimes) {
 			session.addDisposer(() => extensionsResult.runtime.disposeTaskRuntimes?.());
 		}
 		if (ownedSkillDescriptionStore) {

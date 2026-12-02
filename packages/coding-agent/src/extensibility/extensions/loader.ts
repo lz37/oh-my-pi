@@ -133,6 +133,12 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }> = [];
 	/** Session-owned runtime view: other sessions' extensions are not visible here. */
 	readonly taskRuntimeRegistry = new TaskRuntimeRegistry();
+	/** Who owns runtime disposal: the session, or a caller that preloaded this runtime. */
+	#taskRuntimeOwnership: "session" | "caller" = "session";
+	/** Every session-owned runtime ever registered, including suspended/unloaded ones. */
+	readonly #sessionTaskRuntimes = new Set<TaskRuntime>();
+	/** Runtimes already disposed, so teardown and unload cannot double-dispose one. */
+	readonly #disposedTaskRuntimes = new Set<TaskRuntime>();
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -143,17 +149,35 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		this.pendingProviderRegistrations.splice(0, this.pendingProviderRegistrations.length, ...remaining);
 	}
 
+	/** Mark who owns runtime disposal; set by the session host after it knows whether it preloaded the runtime. */
+	setTaskRuntimeOwnership(ownership: "session" | "caller"): void {
+		this.#taskRuntimeOwnership = ownership;
+	}
+
 	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void {
 		this.taskRuntimeRegistry.register(runtime, sourceId);
 		this.taskRuntimeRegistrations.push({ runtime, sourceId });
+		if (this.#taskRuntimeOwnership === "session") this.#sessionTaskRuntimes.add(runtime);
 	}
 
 	unregisterTaskRuntime(id: string, sourceId: string): void {
 		this.taskRuntimeRegistry.unregister(id, sourceId);
-		const remaining = this.taskRuntimeRegistrations.filter(
-			registration => registration.runtime.id !== id || registration.sourceId !== sourceId,
-		);
+		const removed = new Set<TaskRuntime>();
+		const remaining = this.taskRuntimeRegistrations.filter(registration => {
+			if (registration.runtime.id === id && registration.sourceId === sourceId) {
+				removed.add(registration.runtime);
+				return false;
+			}
+			return true;
+		});
 		this.taskRuntimeRegistrations.splice(0, this.taskRuntimeRegistrations.length, ...remaining);
+		// Explicit unload is terminal for that runtime instance; suspension below
+		// keeps it registered in {@link #sessionTaskRuntimes} for resume/teardown.
+		if (this.#taskRuntimeOwnership === "session") {
+			for (const runtime of removed) {
+				if (!remaining.some(registration => registration.runtime === runtime)) this.#disposeTaskRuntime(runtime);
+			}
+		}
 	}
 
 	/** Rebuild the selectable set from the loaded extensions that are not suspended. */
@@ -162,30 +186,41 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		for (const { runtime, sourceId } of this.taskRuntimeRegistrations) {
 			if (activeSources.has(sourceId)) this.taskRuntimeRegistry.register(runtime, sourceId);
 		}
+		// Suspended runtimes stay in #sessionTaskRuntimes so they can resume and
+		// so session teardown still disposes them; unloaded ones are disposed above.
 	}
 
-	/** Session teardown: drop every extension runtime and release each once. */
-	disposeTaskRuntimes(): void {
-		const runtimes = new Set(this.taskRuntimeRegistry.clearExtensions());
-		this.taskRuntimeRegistrations.length = 0;
-		for (const runtime of runtimes) {
-			try {
-				const disposal = runtime.dispose?.();
-				if (disposal) {
-					void disposal.catch(error =>
-						logger.debug("Task runtime dispose failed", {
-							id: runtime.id,
-							error: error instanceof Error ? error.message : String(error),
-						}),
-					);
-				}
-			} catch (error) {
-				logger.debug("Task runtime dispose failed", {
-					id: runtime.id,
-					error: error instanceof Error ? error.message : String(error),
-				});
+	/** Dispose one runtime exactly once. */
+	#disposeTaskRuntime(runtime: TaskRuntime): void {
+		if (this.#disposedTaskRuntimes.has(runtime)) return;
+		this.#disposedTaskRuntimes.add(runtime);
+		try {
+			const disposal = runtime.dispose?.();
+			if (disposal) {
+				void disposal.catch(error =>
+					logger.debug("Task runtime dispose failed", {
+						id: runtime.id,
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
 			}
+		} catch (error) {
+			logger.debug("Task runtime dispose failed", {
+				id: runtime.id,
+				error: error instanceof Error ? error.message : String(error),
+			});
 		}
+	}
+
+	/** Session teardown: drop every extension runtime and release each session-owned runtime once. */
+	disposeTaskRuntimes(): void {
+		// A caller that preloaded this runtime owns its lifetime; leave both the
+		// selectable entries and the runtime instances for that caller.
+		if (this.#taskRuntimeOwnership !== "session") return;
+		this.taskRuntimeRegistry.clearExtensions();
+		this.taskRuntimeRegistrations.length = 0;
+		for (const runtime of this.#sessionTaskRuntimes) this.#disposeTaskRuntime(runtime);
+		this.#sessionTaskRuntimes.clear();
 	}
 
 	getShortcutConflict(): ShortcutConflict | undefined {
@@ -273,6 +308,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	get taskRuntimeRegistry() {
 		return this.runtime.taskRuntimeRegistry;
+	}
+
+	setTaskRuntimeOwnership(ownership: "session" | "caller"): void {
+		this.runtime.setTaskRuntimeOwnership(ownership);
 	}
 
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {

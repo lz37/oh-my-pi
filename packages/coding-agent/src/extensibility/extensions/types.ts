@@ -2600,7 +2600,9 @@ export interface ExtensionRuntimeState {
 	unregisterTaskRuntime(id: string, sourceId: string): void;
 	/** Rebuild the selectable set from the extensions that are not suspended. */
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void;
-	/** Session teardown: drop and dispose every extension runtime. */
+	/** Who owns runtime disposal: this session, or a caller that preloaded the runtime. */
+	setTaskRuntimeOwnership(ownership: "session" | "caller"): void;
+	/** Session teardown: drop and dispose every session-owned extension runtime. */
 	disposeTaskRuntimes(): void;
 	/** What holds `shortcut` for the extension at `extensionPath`; answered by the runner once it exists. */
 	getShortcutConflict(shortcut: KeyId, extensionPath: string): ShortcutConflict | undefined;

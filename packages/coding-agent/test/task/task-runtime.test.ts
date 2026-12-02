@@ -289,6 +289,86 @@ describe("task runtime registry", () => {
 		expect(disposed).toEqual(["late-runtime"]);
 	});
 
+	it("retains a suspended session runtime for teardown and disposes it exactly once", async () => {
+		const runtime = new ExtensionRuntime();
+		let disposeCalls = 0;
+		const suspended = {
+			...fakeRuntime({ id: "suspend-me" }),
+			dispose: async () => {
+				disposeCalls += 1;
+			},
+		};
+		await loadExtensionFromFactory(
+			(pi: ExtensionAPI) => pi.registerTaskRuntime(suspended),
+			"/tmp",
+			new EventBus(),
+			runtime,
+			"extension-suspend",
+		);
+		runtime.syncTaskRuntimes(new Set());
+		expect(runtime.taskRuntimeRegistry.get("suspend-me")).toBeUndefined();
+		expect(disposeCalls).toBe(0);
+		runtime.syncTaskRuntimes(new Set(["extension-suspend"]));
+		expect(runtime.taskRuntimeRegistry.get("suspend-me")).toBeDefined();
+		runtime.disposeTaskRuntimes();
+		expect(disposeCalls).toBe(1);
+		runtime.disposeTaskRuntimes();
+		expect(disposeCalls).toBe(1);
+		expect(runtime.taskRuntimeRegistry.ids()).toEqual(["omp"]);
+	});
+
+	it("disposes an unloaded session runtime once and not again at teardown", async () => {
+		const runtime = new ExtensionRuntime();
+		let disposeCalls = 0;
+		let api: ExtensionAPI | undefined;
+		const unloaded = {
+			...fakeRuntime({ id: "unload-once" }),
+			dispose: async () => {
+				disposeCalls += 1;
+			},
+		};
+		await loadExtensionFromFactory(
+			pi => {
+				api = pi;
+				pi.registerTaskRuntime(unloaded);
+			},
+			"/tmp",
+			new EventBus(),
+			runtime,
+			"extension-unload-once",
+		);
+		api?.unregisterTaskRuntime("unload-once");
+		expect(runtime.taskRuntimeRegistry.get("unload-once")).toBeUndefined();
+		expect(disposeCalls).toBe(1);
+		runtime.disposeTaskRuntimes();
+		expect(disposeCalls).toBe(1);
+	});
+
+	it("leaves a caller-owned runtime untouched by suspension and teardown", async () => {
+		const runtime = new ExtensionRuntime();
+		runtime.setTaskRuntimeOwnership("caller");
+		let disposeCalls = 0;
+		const callerOwned = {
+			...fakeRuntime({ id: "caller-owned" }),
+			dispose: async () => {
+				disposeCalls += 1;
+			},
+		};
+		await loadExtensionFromFactory(
+			(pi: ExtensionAPI) => pi.registerTaskRuntime(callerOwned),
+			"/tmp",
+			new EventBus(),
+			runtime,
+			"caller-extension",
+		);
+		runtime.syncTaskRuntimes(new Set());
+		expect(runtime.taskRuntimeRegistry.get("caller-owned")).toBeUndefined();
+		runtime.disposeTaskRuntimes();
+		expect(disposeCalls).toBe(0);
+		runtime.syncTaskRuntimes(new Set(["caller-extension"]));
+		expect(runtime.taskRuntimeRegistry.get("caller-owned")).toBeDefined();
+	});
+
 	it("rejects external runtimes that would pretend to be native", () => {
 		const registry = TaskRuntimeRegistry.global();
 		expect(() =>

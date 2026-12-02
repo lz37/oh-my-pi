@@ -78,10 +78,14 @@ policy is bound, an operation that cannot be authorized is rejected.
 
 Task runtimes are session-owned: each loaded extension runtime keeps its own
 registry, exposed on the session's `ToolSession`. Runtimes registered in one
-session are invisible to another, suspending or unloading an extension removes
-its runtimes from the selectable set, and session teardown disposes them. A
-runtime id already registered by a different owner cannot be replaced; the
-second registration fails instead of silently routing work.
+session are invisible to another. Suspending an extension removes its runtimes
+from the selectable set but retains them for resume and teardown; explicitly
+unloading one disposes that runtime instance immediately; session teardown
+disposes every remaining session-owned runtime exactly once. A runtime supplied
+by a caller that preloaded the extensions remains caller-owned: suspension
+only changes the session's view, and the caller disposes it. A runtime id
+already registered by a different owner cannot be replaced; the second
+registration fails instead of silently routing work.
 
 ## Extension API
 
