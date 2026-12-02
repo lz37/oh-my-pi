@@ -78,6 +78,8 @@ function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage, registry: AgentR
 	if (scope) {
 		if (!inTaskScope(registry, scope, msg.from)) return false;
 		if (scope.sessionKey !== undefined) {
+			const senderKey = msg.fromSessionKey ?? registry.get(msg.from)?.sessionKey;
+			if (senderKey !== scope.sessionKey) return false;
 			if (registry.get(scope.selfId)?.sessionKey !== scope.sessionKey) return false;
 			const root = registry.get(scope.rootAgentId);
 			if (root !== undefined && root.sessionKey !== scope.sessionKey) return false;
@@ -234,7 +236,13 @@ export class IrcBus implements IrcBusApi {
 	 * is buffered for the recipient to drain later.
 	 */
 	async send({ localOnly, deliveryMode, callerSessionKey, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
-		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+		const fromSessionKey = callerSessionKey ?? this.#registry.get(msg.from)?.sessionKey;
+		const message: IrcMessage = {
+			...msg,
+			...(fromSessionKey ? { fromSessionKey } : {}),
+			id: Snowflake.next(),
+			ts: Date.now(),
+		};
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
@@ -258,7 +266,13 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
-		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+		const fromSessionKey = msg.fromSessionKey ?? this.#registry.get(msg.from)?.sessionKey;
+		const message: IrcMessage = {
+			...msg,
+			...(fromSessionKey ? { fromSessionKey } : {}),
+			id: Snowflake.next(),
+			ts: Date.now(),
+		};
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		this.#enqueue(message);
 		// Counts as sent: a reply wait on the recipient blocks for its answer.
@@ -400,18 +414,9 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 
-		// A pending bus wait from the recipient consumes the message directly
-		// and never hits the inbox; the `wait` tool hands it to its own session,
-		// which injects it as a user turn.
-		const waiter = this.#takeMatchingWaiter(message);
-		if (waiter) {
-			waiter.resolve(message);
-			this.#relayToMainUi(message);
-			return { to: message.to, outcome: revived ? "revived" : "injected" };
-		}
-
-		// External task runtimes have no AgentSession; their live handle is the
-		// delivery surface for `write agent://<id>` while it exists.
+		// Validate a live external recipient's caller before any pending wait is
+		// consumed. A wait filter can only see the bare sender id; an independent
+		// session that also names its root `Main` must not satisfy it.
 		const external = getLiveExternalAgent(message.to, {
 			sessionKey: ref.sessionKey,
 			refGeneration: ref.generation,
@@ -425,6 +430,21 @@ export class IrcBus implements IrcBusApi {
 					error: `Refused: external agent "${message.to}" belongs to a different session than "${message.from}".`,
 				};
 			}
+		}
+
+		// A pending bus wait from the recipient consumes the message directly
+		// and never hits the inbox; the `wait` tool hands it to its own session,
+		// which injects it as a user turn.
+		const waiter = this.#takeMatchingWaiter(message);
+		if (waiter) {
+			waiter.resolve(message);
+			this.#relayToMainUi(message);
+			return { to: message.to, outcome: revived ? "revived" : "injected" };
+		}
+
+		// External task runtimes have no AgentSession; their live handle is the
+		// delivery surface for `write agent://<id>` while it exists.
+		if (external) {
 			try {
 				const delivery = await external.deliver(
 					{ from: message.from, body: message.body, replyTo: message.replyTo, progress: message.progress },
@@ -575,7 +595,8 @@ export class IrcBus implements IrcBusApi {
 			agentId,
 			msg =>
 				(from === undefined || msg.from === from) &&
-				(sessionKey === undefined || this.#registry.get(msg.from)?.sessionKey === sessionKey),
+				(sessionKey === undefined ||
+					(msg.fromSessionKey ?? this.#registry.get(msg.from)?.sessionKey) === sessionKey),
 		);
 	}
 

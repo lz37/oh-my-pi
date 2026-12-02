@@ -754,7 +754,7 @@ export async function resolveEffectiveSubagentPolicy(
 			request.perCallModel ?? request.model,
 			allowExternalPlanMode(request.session.settings, policy.runtimeCapabilities),
 		);
-		await selection.runtime.preflight?.({
+		const preflight = selection.runtime.preflight?.({
 			agentName,
 			cwd: request.session.cwd,
 			profile: selection.profile,
@@ -763,6 +763,30 @@ export async function resolveEffectiveSubagentPolicy(
 			isolated: policy.isIsolated,
 			maxRuntimeMs: request.maxRuntimeMs ?? 0,
 		});
+		if (preflight) {
+			const signal = request.signal;
+			let onAbort: (() => void) | undefined;
+			const aborted = new Promise<never>((_, reject) => {
+				onAbort = () =>
+					reject(
+						new StructuredSubagentError(
+							"preflight",
+							"External runtime preflight was cancelled before it settled.",
+						),
+					);
+				if (signal?.aborted) {
+					onAbort();
+					return;
+				}
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
+			try {
+				await Promise.race([preflight, aborted]);
+			} finally {
+				if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+				if (signal?.aborted) void preflight.catch(() => {});
+			}
+		}
 	}
 	return policy;
 }

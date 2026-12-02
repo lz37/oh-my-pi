@@ -301,6 +301,14 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
  * Resolves output IDs like "reviewer_0" to their artifact files,
  * with optional JSON extraction.
  */
+/** A caller may read only an output whose agent belongs to its own root session. */
+function ownsAgentOutput(registry: AgentRegistryApi, agentId: string, context: ResolveContext | undefined): boolean {
+	const ref = registry.get(agentId);
+	if (!ref?.sessionKey) return true;
+	if (context?.rootSessionId === undefined) return true;
+	return ref.sessionKey === context.rootSessionId;
+}
+
 export class AgentProtocolHandler implements ProtocolHandler {
 	readonly scheme = "agent";
 	readonly spec: SchemeSpec = {
@@ -332,7 +340,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		if (!ownsAgentOutput(registry, outputId, context)) return null;
+		if (isSuperseded(registry, outputId)) return null;
 		const dirs = await this.#outputDirs(context);
 		if (dirs.length === 0) return null;
 		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
@@ -395,6 +405,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		// A spawn waiting for a slot (or still opening its session) has a job but
 		// no live session yet: hold the message for its run to take on start.
+		const callerSessionKey =
+			session.getRootSessionId?.() ?? session.getSessionId?.() ?? session.getAgentSession?.()?.instanceKey;
 		const recipient = registry.get(to);
 		const liveExternal = recipient
 			? getLiveExternalAgent(to, {
@@ -407,14 +419,18 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				? undefined
 				: session.asyncJobManager?.getJob(to);
 		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
+			IrcBus.global().park({
+				from: senderId,
+				...(callerSessionKey ? { fromSessionKey: callerSessionKey } : {}),
+				to,
+				body: content,
+				...(progress ? { progress: true } : {}),
+			});
 			return {
 				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
 				details: { message: { op: "send", from: senderId, to } },
 			};
 		}
-		const callerSessionKey =
-			session.getRootSessionId?.() ?? session.getSessionId?.() ?? session.getAgentSession?.()?.instanceKey;
 		const result = await executeSend(
 			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), callerSessionKey },
 			{ to, message: content, progress, remote },
@@ -444,6 +460,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
+		const localId = pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId;
+		if (!ownsAgentOutput(registry, localId, context)) {
+			throw new Error(`Agent "${localId}" belongs to another session and its output is not readable here.`);
+		}
 		return this.#resolveOutput(url, {
 			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),

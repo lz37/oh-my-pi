@@ -659,19 +659,19 @@ export async function cancelAgentRegistration(
 	if (ref.parentId !== ownerId) {
 		return { id, status: "not_found", message: `Agent ${id} was not spawned by you and cannot be cancelled.` };
 	}
-	const callerKey = callerSessionKey ?? killScopeSessionKey(session);
-	if (ref.sessionKey === undefined || callerKey === undefined || ref.sessionKey !== callerKey) {
-		return {
-			id,
-			status: "not_found",
-			message: `Agent ${id} belongs to another session and cannot be killed from this one.`,
-		};
-	}
 	const external = getLiveExternalAgent(id, {
 		sessionKey: ref.sessionKey,
 		refGeneration: ref.generation,
 	});
 	if (external) {
+		const callerKey = callerSessionKey ?? killScopeSessionKey(session);
+		if (ref.sessionKey === undefined || callerKey === undefined || ref.sessionKey !== callerKey) {
+			return {
+				id,
+				status: "not_found",
+				message: `Agent ${id} belongs to another session and cannot be killed from this one.`,
+			};
+		}
 		try {
 			await external.dispose(reason);
 		} catch (error) {

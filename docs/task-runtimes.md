@@ -174,6 +174,11 @@ runtimes must declare `promptOwnership: "remote"`, a non-`omp-registry`
 `modelSelection`, and `nativeRevival`/`focusableSession`/`speculativeLaunch`
 false. A factory that throws has its runtime registrations rolled back.
 
+A preloaded runtime registry may be shared by more than one session. v1 does
+not give each session an independent selectable lifetime over that shared
+registry; concurrent suspension by one session while another runs is
+unsupported. Give a preloaded runtime a single owner or leave it unsuspended.
+
 ### Selecting a runtime
 
 1. `task.agentRuntimeOverrides[agentName]` (profile/runtime name, or

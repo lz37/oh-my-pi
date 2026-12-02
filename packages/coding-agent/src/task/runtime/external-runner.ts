@@ -714,6 +714,28 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	}
 	turnSettled = true;
 
+	// Publish the initial answer before draining parked follow-ups. The adaptor
+	// owns each follow-up's artifact update; writing the initial answer after a
+	// follow-up would overwrite the newer publication.
+	const rawOutput = turn?.output ?? outputBuffer;
+	const fullOutput = rawOutput.length > 0 ? rawOutput : outputBuffer;
+	let outputPath: string | undefined;
+	let outputMeta: { lineCount: number; charCount: number } | undefined;
+	if (fullOutput.trim().length > 0) {
+		const candidatePath = path.join(artifactsDir, `${id}.md`);
+		try {
+			await writeArtifact(candidatePath, fullOutput);
+			outputPath = candidatePath;
+			outputMeta = { lineCount: fullOutput.split("\n").length, charCount: fullOutput.length };
+		} catch (writeError) {
+			logger.warn("Failed to persist external subagent output artifact", {
+				agentId: id,
+				path: candidatePath,
+				error: writeError instanceof Error ? writeError.message : String(writeError),
+			});
+		}
+	}
+
 	const outcome = turn?.outcome ?? (controller.signal.aborted ? "cancelled" : "failed");
 	const aborted = outcome === "cancelled" || (controller.signal.aborted && outcome !== "completed");
 	if (!usage && turn?.usage && caps.usageReporting !== "none") {
@@ -733,12 +755,18 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		for (let n = 0; n < 100; n++) {
 			const message = bus.take(id, undefined, sessionKey);
 			if (!message) break;
+			const abort = abortRace(controller.signal, 0);
 			try {
-				const delivery = await handle.deliverMessage(
-					{ from: message.from, body: message.body, replyTo: message.replyTo, progress: message.progress },
-					"followUp",
-				);
-				if (delivery.outcome === "rejected") break;
+				const raced = await Promise.race([
+					handle
+						.deliverMessage(
+							{ from: message.from, body: message.body, replyTo: message.replyTo, progress: message.progress },
+							"followUp",
+						)
+						.then(delivery => ({ delivery })),
+					abort.promise.then(() => ({ delivery: undefined })),
+				]);
+				if (!raced.delivery || raced.delivery.outcome === "rejected") break;
 				drained = true;
 			} catch (error) {
 				logger.debug("External runtime parked-message delivery failed", {
@@ -746,6 +774,8 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 					error: error instanceof Error ? error.message : String(error),
 				});
 				break;
+			} finally {
+				abort.dispose();
 			}
 		}
 		return drained;
@@ -780,8 +810,6 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		);
 	}
 
-	const rawOutput = turn?.output ?? outputBuffer;
-	const fullOutput = rawOutput.length > 0 ? rawOutput : outputBuffer;
 	const exitCode = aborted ? 1 : outcome === "failed" ? 1 : 0;
 	const error =
 		outcome === "failed"
@@ -794,23 +822,6 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		maxLines: MAX_OUTPUT_LINES,
 	});
 	const truncated = wasTruncated === true;
-
-	let outputPath: string | undefined;
-	let outputMeta: { lineCount: number; charCount: number } | undefined;
-	if (fullOutput.trim().length > 0) {
-		const candidatePath = path.join(artifactsDir, `${id}.md`);
-		try {
-			await writeArtifact(candidatePath, fullOutput);
-			outputPath = candidatePath;
-			outputMeta = { lineCount: fullOutput.split("\n").length, charCount: fullOutput.length };
-		} catch (writeError) {
-			logger.warn("Failed to persist external subagent output artifact", {
-				agentId: id,
-				path: candidatePath,
-				error: writeError instanceof Error ? writeError.message : String(writeError),
-			});
-		}
-	}
 
 	const structuredOutput = postHocStructuredOutput(policy, fullOutput, exitCode, error);
 	if (structuredOutput?.status === "invalid" && policy.schema.mode === "strict" && exitCode === 0) {

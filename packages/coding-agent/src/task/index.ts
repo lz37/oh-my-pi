@@ -1341,11 +1341,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const run = adopted.get(index);
 			const baseAgentId =
 				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
+			// Re-resolve immediately before publishing an id: a queued item can
+			// cross a settings/override change between the call-level preflight and
+			// this slot. Reserve from the latest selection so dispatch cannot later
+			// suffix an already-published id.
+			let externalForId = policy.external;
+			try {
+				externalForId = (await this.#resolveSpawnPreflight(spawnParamsFor(params, item, defaultAgent))).external;
+			} catch {}
 			const externalIdReservation =
 				run?.identity.externalIdReservation ??
-				(policy.external
-					? reserveExternalAgentId(baseAgentId, id => manager?.getJob(id) !== undefined)
-					: undefined);
+				(externalForId ? reserveExternalAgentId(baseAgentId, id => manager?.getJob(id) !== undefined) : undefined);
 			const agentId = externalIdReservation?.id ?? baseAgentId;
 			const assignment = spawnAssignment(item);
 			spawns.push({
