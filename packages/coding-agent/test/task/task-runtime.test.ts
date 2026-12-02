@@ -2752,6 +2752,80 @@ describe("task tool external identity", () => {
 			await manager.dispose({ timeoutMs: 1_000 });
 		}
 	});
+
+	it("carries the reserved id through the mixed-sync launch and releases it", async () => {
+		const blockingAgent: AgentDefinition = {
+			...EXTERNAL_AGENT,
+			name: "remote-blocking",
+			blocking: true,
+		};
+		const asyncAgent: AgentDefinition = { ...EXTERNAL_AGENT, name: "remote-async" };
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: () => {} });
+		const spawned: string[] = [];
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => {
+					spawned.push(request.agentId);
+				},
+				onDeliver: async () => ({ outcome: "injected" }),
+			}),
+			"ext",
+		);
+		AgentRegistry.global().register({
+			id: "Alpha",
+			displayName: "Alpha",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-mixed",
+			session: null,
+		});
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [blockingAgent, asyncAgent],
+			projectAgentsDir: null,
+		});
+		const sess = Object.assign(session({ "async.enabled": true, "task.batch": true }, [blockingAgent, asyncAgent]), {
+			asyncJobManager: manager,
+			agentRegistry: AgentRegistry.global(),
+			getSessionId: () => "session-mixed",
+			getAgentId: () => "Main",
+		});
+		try {
+			const tool = await TaskTool.create(sess);
+			const result = await tool.execute(
+				"tc-external-mixed-collision",
+				{
+					context: "shared",
+					tasks: [
+						{ name: "Alpha", agent: "remote-blocking", task: "sync work" },
+						{ name: "Beta", agent: "remote-async", task: "async work" },
+					],
+				},
+				new AbortController().signal,
+			);
+			const progressIds = result.details?.progress?.map(row => row.id) ?? [];
+			expect(progressIds).toContain("Alpha-2");
+			expect(progressIds).not.toContain("Alpha");
+			expect(spawned).toContain("Alpha-2");
+			expect(spawned).not.toContain("Alpha");
+			expect(AgentRegistry.global().get("Alpha-2")).toMatchObject({
+				id: "Alpha-2",
+				parentId: "Main",
+			});
+			expect(getLiveExternalAgent("Alpha-2")).toBeDefined();
+			const asyncJobId = result.details?.async?.jobId;
+			if (!asyncJobId) throw new Error("mixed call must publish an async job id");
+			await manager.getJob(asyncJobId)?.promise;
+			await expect(cancelAgentRegistration(sess, "Main", "Alpha-2", AGENT_KILL_LABEL)).resolves.toMatchObject({
+				status: "cancelled",
+			});
+			expect(AgentRegistry.global().get("Alpha-2")).toBeUndefined();
+			const released = AgentRegistry.global().reserveLaunch("Alpha-2");
+			expect(released).toBeDefined();
+			if (released) AgentRegistry.global().releaseLaunch("Alpha-2", released);
+		} finally {
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	});
 });
 
 describe("task description runtime badge", () => {

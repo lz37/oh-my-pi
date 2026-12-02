@@ -1969,6 +1969,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						index: spawn.index,
 						agentId: spawn.preAllocatedId,
 						detached: false,
+						externalIdReservation: spawn.externalIdReservation,
 					});
 				run.attach({
 					signal: workerSignal,
@@ -1991,7 +1992,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		);
 		// A worker never invoked (call aborted first) never attached its adopted run.
 		spawns.forEach((spawn, position) => {
-			if (!results[position]) spawn.run?.discard("task call aborted before the spawn started");
+			if (results[position]) return;
+			spawn.run?.discard("task call aborted before the spawn started");
+			// A worker that never ran left no SpawnRun behind to release the
+			// caller-held id reservation.
+			if (!spawn.run) spawn.externalIdReservation?.release();
 		});
 		return results.map((settled, position) => {
 			if (!settled) return undefined;
