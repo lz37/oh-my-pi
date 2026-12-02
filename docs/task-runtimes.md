@@ -61,9 +61,9 @@ agent-control plane** in both directions:
 | --- | --- | --- |
 | `list` | external → OMP | Agents in the granted task tree only (no arbitrary discovery) |
 | `task` | external → OMP | Spawn a **native OMP** agent; reports `spawned` only after the child passes preflight/admission; carries the caller's parentage, absolute depth, and agent ancestry |
-| `send` | external → OMP | Message a scoped agent through OMP's IRC bus; OMP chooses `followUp`/`aside` from the target's state (no caller-selected mode) |
-| `wait` | external → OMP | Wait on the **caller's own** mailbox for a message from a scoped sender (bounded timeout, caller lifetime) |
-| `cancel` | external → OMP | Kill a scoped descendant under OMP's standard parent-kill label |
+| `send` | external → OMP | Message a scoped agent through OMP's IRC bus; a requested `steer`/`aside`/`followUp` mode is honored, else OMP chooses `followUp`/`aside` from the target's state |
+| `wait` | external → OMP | Wait on the **caller's own** mailbox for a message from a scoped sender in the same top-level session (bounded timeout, caller lifetime) |
+| `cancel` | external → OMP | Kill a scoped descendant under OMP's standard parent-kill label; an optional diagnostic reason is kept in the result |
 | `status` | external → OMP | Status/running/activity for a scoped agent |
 | `runTurn`, `deliverMessage`, `cancel`, `status`, progress/usage | OMP → external | Handle contract below |
 
@@ -216,7 +216,10 @@ External runtimes reject unless explicitly supported:
   TTL; `deliverMessage` mode is `followUp` when idle, else `aside`.
 - **External → OMP:** `host.agents` provides the scoped semantic operations
   above. Every call is authorized at invocation; scope is the task tree rooted
-  at the OMP agent that spawned the external runtime. Depth is capped
+  at the OMP agent that spawned the external runtime, and every ref in that
+  tree carries the same top-level session key. Two SDK sessions that both name
+  their root agent `Main` therefore cannot list, status, message, wait on, or
+  kill each other's agents. Depth is capped
   (`AGENT_CONTROL_MAX_DEPTH`), a spawned native child inherits the remote
   caller's absolute depth and parent id, and `task` refuses to spawn another
   external runtime or re-enter an agent already in the carried ancestry
@@ -224,8 +227,8 @@ External runtimes reject unless explicitly supported:
 - **Wait is caller-bound.** `wait` reads only the calling external agent's
   mailbox and accepts only senders in its live task-tree scope, even when
   `from` is omitted; the scope is evaluated at delivery, so newly admitted
-  descendants are accepted and removed senders are rejected. It can never
-  drain a parent's or sibling's mail.
+  descendants are accepted and removed or cross-session senders are rejected.
+  It can never drain a parent's, sibling's, or another session's mail.
 - **One lifetime.** The control plane shares the runtime driver's abort
   signal: once `task.maxRuntimeMs` expires or the parent cancels, new control
   calls are refused, in-flight waits abort, admission races are rejected, and a
@@ -271,7 +274,8 @@ system prompts, skills, rules, history, context files, or tool schemas.
   start only native agents, so `external A → native B → external A` is refused
   at policy resolution rather than only at the gateway check.
 - `wait` reads only the caller's own mailbox and filters senders by the live
-  task-tree scope; a remote agent cannot consume a sibling's or parent's mail.
+  task-tree and top-level session scope; a remote agent cannot consume a
+  sibling's, parent's, or another session's mail.
 - Session-bound control object: the grant is created per live external handle,
   not a reusable bearer token across sessions.
 - Incoming event payloads are bounded by core; adaptors must bound their own

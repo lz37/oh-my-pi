@@ -39,7 +39,7 @@ import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/leg
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
-import { TaskRuntimeRegistry } from "../../task/runtime/registry";
+import { TaskRuntimeRegistry, type TaskRuntimeCheckpoint } from "../../task/runtime/registry";
 import type { TaskRuntime } from "../../task/runtime/types";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
 import { sanitizeDisplayLine } from "../inventory/display-text";
@@ -186,6 +186,14 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	 * running remote task cannot keep spending after the user unloads the
 	 * extension. Other sources keep their registrations and in-flight work.
 	 */
+	checkpointTaskRuntimes(): TaskRuntimeCheckpoint {
+		return this.taskRuntimeRegistry.checkpoint();
+	}
+
+	restoreTaskRuntimes(checkpoint: TaskRuntimeCheckpoint): void {
+		this.taskRuntimeRegistry.restore(checkpoint);
+	}
+
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
 		this.taskRuntimeRegistry.setActiveForOwners(owner => activeSources.has(owner));
 		for (const { runtime, sourceId } of this.taskRuntimeRegistrations) {
@@ -320,6 +328,14 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	setTaskRuntimeOwnership(ownership: "session" | "caller"): void {
 		this.runtime.setTaskRuntimeOwnership(ownership);
+	}
+
+	checkpointTaskRuntimes(): TaskRuntimeCheckpoint {
+		return this.runtime.checkpointTaskRuntimes();
+	}
+
+	restoreTaskRuntimes(checkpoint: TaskRuntimeCheckpoint): void {
+		this.runtime.restoreTaskRuntimes(checkpoint);
 	}
 
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
@@ -636,7 +652,8 @@ async function runExtensionFactory(
 	runtime: IExtensionRuntime,
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
-	const taskRuntimeCheckpoint = [...(runtime.taskRuntimeRegistrations ?? [])];
+	const taskRuntimeRegistrationsCheckpoint = [...(runtime.taskRuntimeRegistrations ?? [])];
+	const taskRuntimeRegistryCheckpoint = runtime.checkpointTaskRuntimes?.();
 
 	try {
 		await factory(api);
@@ -647,16 +664,21 @@ async function runExtensionFactory(
 			...providerRegistrationCheckpoint,
 		);
 		// A failed factory must not leave half its runtimes selectable, and a
-		// replaced earlier registration must come back.
+		// replaced earlier registration must come back. Restore the exact
+		// registry rows: re-registering would reactivate a suspended runtime and
+		// abort the lifetime unrelated in-flight runs hold.
 		const taskRuntimeRegistrations = runtime.taskRuntimeRegistrations;
 		if (taskRuntimeRegistrations) {
-			for (const added of taskRuntimeRegistrations.slice(taskRuntimeCheckpoint.length)) {
+			const checkpointRuntimes = new Set(
+				taskRuntimeRegistryCheckpoint?.entries.map(entry => entry.runtime) ??
+					taskRuntimeRegistrationsCheckpoint.map(entry => entry.runtime),
+			);
+			for (const added of taskRuntimeRegistrations.slice(taskRuntimeRegistrationsCheckpoint.length)) {
+				if (checkpointRuntimes.has(added.runtime)) continue;
 				runtime.unregisterTaskRuntime(added.runtime.id, added.sourceId);
 			}
-			for (const kept of taskRuntimeCheckpoint) {
-				runtime.registerTaskRuntime(kept.runtime, kept.sourceId);
-			}
-			taskRuntimeRegistrations.splice(0, taskRuntimeRegistrations.length, ...taskRuntimeCheckpoint);
+			if (taskRuntimeRegistryCheckpoint) runtime.restoreTaskRuntimes?.(taskRuntimeRegistryCheckpoint);
+			taskRuntimeRegistrations.splice(0, taskRuntimeRegistrations.length, ...taskRuntimeRegistrationsCheckpoint);
 		}
 		throw error;
 	}

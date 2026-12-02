@@ -17,6 +17,7 @@ import { truncateTail } from "../../tools/streaming-output";
 import type { AgentProgress, SingleResult, StructuredSubagentOutput } from "../task-details";
 import externalTaskPromptTemplate from "../../prompts/tools/external-task-prompt.md" with { type: "text" };
 import { oneLineLabel } from "../task-details";
+import { spawnRootSessionId } from "../root-session";
 import type { EffectiveSubagentPolicy, StructuredSubagentRequest } from "../structured-subagent";
 import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from "../types";
 import { cfgTaskAgentIdleTtlMs } from "../settings";
@@ -286,6 +287,11 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			: undefined;
 
 	const parentAgentId = request.session.getAgentId?.() ?? MAIN_AGENT_ID;
+	const sessionKey =
+		spawnRootSessionId(request.session) ??
+		request.session.getSessionId?.() ??
+		request.session.getAgentSession?.()?.instanceKey;
+	const parentSessionKey = request.session.getAgentSession?.()?.instanceKey;
 	// This external agent is a child of the spawning OMP session: its absolute
 	// depth is that session's depth + 1, not the session's own depth.
 	const taskDepth = (request.session.taskDepth ?? 0) + 1;
@@ -566,9 +572,12 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			displayName: oneLineLabel(request.identity?.label ?? id, 60),
 			kind: "sub",
 			parentId: parentAgentId,
+			parentSessionKey,
+			sessionKey,
 			session: null,
 			status: "running",
 			activity: oneLineLabel(assignment, 120),
+			...(sessionKey ? { history: { rootSessionId: sessionKey } } : {}),
 		});
 	} catch (error) {
 		logger.debug("External runtime could not register its agent ref", {
@@ -622,6 +631,8 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			agentId: id,
 			runtimeId: policy.runtimeId,
 			parentAgentId,
+			sessionKey: ref?.sessionKey,
+			refGeneration: ref?.generation,
 			handle,
 			deliver: async (message, mode) => {
 				if (!handle?.deliverMessage) {

@@ -100,7 +100,7 @@ import type { BashResult } from "../../exec/bash-executor";
 import type { LiveTranscript } from "../../live/controller";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type * as PiCodingAgent from "../../index";
-import type { TaskRuntimeRegistry } from "../../task/runtime/registry";
+import type { TaskRuntimeCheckpoint, TaskRuntimeRegistry } from "../../task/runtime/registry";
 import type { TaskRuntime } from "../../task/runtime/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
@@ -2598,6 +2598,10 @@ export interface ExtensionRuntimeState {
 	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void;
 	/** Remove a task-runtime registration owned by `sourceId`. */
 	unregisterTaskRuntime(id: string, sourceId: string): void;
+	/** Snapshot exact runtime rows for a failed factory rollback. */
+	checkpointTaskRuntimes(): TaskRuntimeCheckpoint;
+	/** Restore exact runtime rows without re-registering or reactivating them. */
+	restoreTaskRuntimes(checkpoint: TaskRuntimeCheckpoint): void;
 	/** Rebuild the selectable set from the extensions that are not suspended. */
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void;
 	/** Who owns runtime disposal: this session, or a caller that preloaded the runtime. */

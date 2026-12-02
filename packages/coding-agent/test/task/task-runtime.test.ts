@@ -319,6 +319,66 @@ describe("task runtime registry", () => {
 		expect(runtime.taskRuntimeRegistry.ids()).toEqual(["omp"]);
 	});
 
+	it("restores exact suspended/active rows when a later factory fails", async () => {
+		const runtime = new ExtensionRuntime();
+		await loadExtensionFromFactory(
+			pi => pi.registerTaskRuntime(fakeRuntime({ id: "suspended" })),
+			"/tmp",
+			new EventBus(),
+			runtime,
+			"ext-suspended",
+		);
+		await loadExtensionFromFactory(
+			pi => pi.registerTaskRuntime(fakeRuntime({ id: "active" })),
+			"/tmp",
+			new EventBus(),
+			runtime,
+			"ext-active",
+		);
+		runtime.syncTaskRuntimes(new Set(["ext-active"]));
+		const before = runtime.taskRuntimeRegistry.checkpoint();
+		const suspended = before.entries.find(entry => entry.id === "suspended");
+		const active = before.entries.find(entry => entry.id === "active");
+		if (!suspended || !active) throw new Error("both runtimes must register");
+		expect(suspended.active).toBe(false);
+		expect(active.active).toBe(true);
+		const activeSignal = active.lifetime.signal;
+
+		await expect(
+			loadExtensionFromFactory(
+				pi => {
+					pi.registerTaskRuntime(fakeRuntime({ id: "added-by-failed-factory" }));
+					throw new Error("late factory failed");
+				},
+				"/tmp",
+				new EventBus(),
+				runtime,
+				"ext-late",
+			),
+		).rejects.toThrow(/late factory failed/);
+
+		const after = runtime.taskRuntimeRegistry.checkpoint();
+		const suspendedAfter = after.entries.find(entry => entry.id === "suspended");
+		const activeAfter = after.entries.find(entry => entry.id === "active");
+		expect(suspendedAfter).toMatchObject({
+			active: false,
+			generation: suspended.generation,
+			lifetime: suspended.lifetime,
+			owner: "ext-suspended",
+		});
+		expect(activeAfter).toMatchObject({
+			active: true,
+			generation: active.generation,
+			lifetime: active.lifetime,
+			owner: "ext-active",
+		});
+		expect(activeSignal.aborted).toBe(false);
+		expect(after.entries.some(entry => entry.id === "added-by-failed-factory")).toBe(false);
+		expect(runtime.taskRuntimeRegistry.get("suspended")).toBeUndefined();
+		expect(runtime.taskRuntimeRegistry.get("active")).toBeDefined();
+		expect(runtime.taskRuntimeRegistrations.map(entry => entry.runtime.id)).toEqual(["suspended", "active"]);
+	});
+
 	it("disposes an unloaded session runtime once and not again at teardown", async () => {
 		const runtime = new ExtensionRuntime();
 		let disposeCalls = 0;
@@ -1813,14 +1873,84 @@ describe("remote native dispatch", () => {
 	});
 });
 
+describe("cross-session external runs", () => {
+	it("each real external run sees only its own top-level session", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		const started = new Map<string, { host: TaskRuntimeSpawnRequest["host"]; release: PromiseWithResolvers<void> }>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => {
+					started.set(request.agentId, {
+						host: request.host,
+						release: Promise.withResolvers<void>(),
+					});
+				},
+				onRun: async (_emit, _signal, request) => {
+					await started.get(request.agentId)?.release.promise;
+					return { outcome: "completed", output: "done" };
+				},
+			}),
+			"ext",
+		);
+		const makeSession = (sessionId: string) =>
+			Object.assign(session({}, [EXTERNAL_AGENT]), {
+				getSessionId: () => sessionId,
+				getAgentId: () => "Main",
+			});
+		const runA = runStructuredSubagent({
+			session: makeSession("session-a"),
+			invocationKind: "task",
+			assignment: "A",
+			agent: "remote",
+			keepAlive: false,
+		});
+		const runB = runStructuredSubagent({
+			session: makeSession("session-b"),
+			invocationKind: "task",
+			assignment: "B",
+			agent: "remote",
+			keepAlive: false,
+		});
+		try {
+			for (let i = 0; i < 200 && started.size < 2; i++) await Bun.sleep(5);
+			expect(started.size).toBe(2);
+			const runs = [...started];
+			const [idA, entryA] = runs[0];
+			const [idB, entryB] = runs[1];
+			expect(idA).not.toBe(idB);
+			const idsA = (await entryA.host.agents.list()).map(row => row.id);
+			const idsB = (await entryB.host.agents.list()).map(row => row.id);
+			expect(idsA).toContain(idA);
+			expect(idsA).not.toContain(idB);
+			expect(idsB).toContain(idB);
+			expect(idsB).not.toContain(idA);
+
+			await expect(entryA.host.agents.status({ agentId: idB })).rejects.toThrow(/outside/);
+			await expect(entryA.host.agents.cancel({ agentId: idB })).rejects.toThrow(/outside/);
+			await expect(entryA.host.agents.send({ agentId: idB, message: "cross" })).resolves.toMatchObject({
+				outcome: "rejected",
+			});
+			IrcBus.global().park({ from: idB, to: idA, body: "cross-session" });
+			expect(await entryA.host.agents.wait({ timeoutMs: 25 })).toEqual({ timedOut: true });
+		} finally {
+			for (const entry of started.values()) entry.release.resolve();
+			await Promise.allSettled([runA, runB]);
+		}
+	});
+});
+
 describe("agent-control plane", () => {
-	function controlFor(selfId: string, parentAgentId: string, selfDepth = 1) {
+	function controlFor(selfId: string, parentAgentId: string, selfDepth = 1, sessionKey?: string) {
 		const spawns: string[] = [];
 		const control = createExternalAgentControl({
 			session: Object.assign(session(), { agentRegistry: AgentRegistry.global() }),
 			selfId,
 			parentAgentId,
 			selfDepth,
+			sessionKey,
 			runtimeId: "fake",
 			signal: new AbortController().signal,
 			spawnNativeAgent: async (request: { agent: string; task: string }) => {
@@ -1993,6 +2123,107 @@ describe("agent-control plane", () => {
 			timedOut: false,
 			message: { from: "Parent", body: "inside the tree" },
 		});
+	});
+
+	it("keeps independent top-level sessions out of each other's control plane", async () => {
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Main", displayName: "Main A", kind: "main", sessionKey: "session-a", session: null });
+		registry.register({
+			id: "ExternalA",
+			displayName: "External A",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-a",
+			session: null,
+		});
+		registry.register({
+			id: "SiblingA",
+			displayName: "Sibling A",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-a",
+			session: null,
+		});
+		registry.register({
+			id: "ExternalB",
+			displayName: "External B",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-b",
+			session: null,
+		});
+		const refA = registry.get("SiblingA");
+		const refB = registry.get("ExternalB");
+		if (!refA || !refB) throw new Error("test refs must register");
+		const a = controlFor("ExternalA", "Main", 1, "session-a");
+		const b = controlFor("ExternalB", "Main", 1, "session-b");
+
+		const idsA = (await a.control.list()).map(row => row.id);
+		expect(idsA).toEqual(expect.arrayContaining(["ExternalA", "SiblingA"]));
+		expect(idsA).not.toContain("ExternalB");
+		expect((await b.control.list()).map(row => row.id)).not.toContain("ExternalA");
+
+		await expect(a.control.status({ agentId: "SiblingA" })).resolves.toMatchObject({ id: "SiblingA" });
+		await expect(a.control.status({ agentId: "ExternalB" })).rejects.toThrow(/outside/);
+		await expect(a.control.cancel({ agentId: "ExternalB" })).rejects.toThrow(/outside/);
+
+		let mode: string | undefined;
+		const release = registerLiveExternalAgent({
+			agentId: "SiblingA",
+			runtimeId: "fake",
+			sessionKey: "session-a",
+			refGeneration: refA.generation,
+			handle: {} as never,
+			deliver: async (_message, requested) => {
+				mode = requested;
+				return { outcome: "injected" };
+			},
+			dispose: async () => {},
+		});
+		await expect(a.control.send({ agentId: "SiblingA", message: "hello", mode: "steer" })).resolves.toMatchObject({
+			outcome: "injected",
+		});
+		expect(mode).toBe("steer");
+		await expect(a.control.send({ agentId: "ExternalB", message: "cross" })).resolves.toMatchObject({
+			outcome: "rejected",
+		});
+
+		IrcBus.global().park({ from: "ExternalB", to: "ExternalA", body: "cross-session" });
+		expect(await a.control.wait({ timeoutMs: 25 })).toEqual({ timedOut: true });
+		IrcBus.global().park({ from: "SiblingA", to: "ExternalA", body: "same session" });
+		expect(await a.control.wait({ timeoutMs: 25 })).toMatchObject({
+			timedOut: false,
+			message: { from: "SiblingA", body: "same session" },
+		});
+
+		registry.register({
+			id: "ChildA",
+			displayName: "Child A",
+			kind: "sub",
+			parentId: "ExternalA",
+			sessionKey: "session-a",
+			session: null,
+		});
+		const child = registry.get("ChildA");
+		if (!child) throw new Error("child must register");
+		let disposed = false;
+		const releaseChild = registerLiveExternalAgent({
+			agentId: "ChildA",
+			runtimeId: "fake",
+			sessionKey: "session-a",
+			refGeneration: child.generation,
+			handle: {} as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async () => {
+				disposed = true;
+			},
+		});
+		await expect(a.control.cancel({ agentId: "ChildA" })).resolves.toMatchObject({ status: "cancelled" });
+		expect(disposed).toBe(true);
+		expect(a.control.grant().scope.sessionKey).toBe("session-a");
+		expect(b.control.grant().scope.sessionKey).toBe("session-b");
+		release();
+		releaseChild();
 	});
 
 	it("enforces the advertised absolute depth cap", async () => {

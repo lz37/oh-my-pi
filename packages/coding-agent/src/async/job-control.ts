@@ -652,7 +652,10 @@ export async function cancelAgentRegistration(
 	if (ref.parentId !== ownerId) {
 		return { id, status: "not_found", message: `Agent ${id} was not spawned by you and cannot be cancelled.` };
 	}
-	const external = getLiveExternalAgent(id);
+	const external = getLiveExternalAgent(id, {
+		sessionKey: ref.sessionKey,
+		refGeneration: ref.generation,
+	});
 	if (external) {
 		try {
 			await external.dispose(reason);

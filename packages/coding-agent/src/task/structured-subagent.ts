@@ -1240,6 +1240,10 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					selfId: id,
 					parentAgentId: baseOptions.parentAgentId ?? MAIN_AGENT_ID,
 					selfDepth: externalDepth,
+					sessionKey:
+						spawnRootSessionId(request.session) ??
+						request.session.getSessionId?.() ??
+						request.session.getAgentSession?.()?.instanceKey,
 					runtimeId: policy.runtimeId,
 					signal: lifetime.signal,
 					spawnNativeAgent: async spawn => {

@@ -40,6 +40,8 @@ export interface ExternalAgentControlServices {
 	/** Absolute task depth of this external agent (its spawner's depth + 1). */
 	readonly selfDepth: number;
 	readonly runtimeId: string;
+	/** Top-level session tree this control plane belongs to. */
+	readonly sessionKey?: string;
 	readonly signal: AbortSignal;
 	/**
 	 * Spawn a native OMP agent. The provided callback owns agent-definition
@@ -54,8 +56,40 @@ interface ScopeTree {
 }
 
 /** Build the task tree rooted at `rootId` (parent/child links), plus the caller itself. */
-function scopeTree(rootId: string, selfId: string): ScopeTree {
+function scopeTree(rootId: string, selfId: string, sessionKey?: string): ScopeTree {
 	const refs = AgentRegistry.global().list();
+	if (sessionKey !== undefined) {
+		// Session ownership is authoritative: two independent top-level sessions
+		// both name their agent "Main", so parent ids alone cannot separate their
+		// trees. Every ref minted in this process carries the root session key.
+		const ids = new Set<string>();
+		const depth = new Map<string, number>();
+		for (const ref of refs) {
+			if (ref.sessionKey === sessionKey) ids.add(ref.id);
+		}
+		if (!ids.has(selfId)) ids.add(selfId);
+		const depthOf = (id: string): number => {
+			const cached = depth.get(id);
+			if (cached !== undefined) return cached;
+			const seen = new Set<string>();
+			let current: string | undefined = id;
+			let level = 0;
+			while (current !== undefined && !seen.has(current)) {
+				seen.add(current);
+				const cachedParent = depth.get(current);
+				if (cachedParent !== undefined) {
+					level += cachedParent;
+					break;
+				}
+				level += 1;
+				current = refs.find(ref => ref.id === current)?.parentId;
+			}
+			const value = id === selfId ? Math.max(1, level - 1) : Math.max(0, level - 1);
+			depth.set(id, value);
+			return value;
+		};
+		return { ids, depthOf };
+	}
 	const children = new Map<string, string[]>();
 	for (const ref of refs) {
 		if (!ref.parentId) continue;
@@ -88,7 +122,7 @@ function scopeTree(rootId: string, selfId: string): ScopeTree {
  * agent leaves scope immediately.
  */
 export function createExternalAgentControl(services: ExternalAgentControlServices): TaskRuntimeAgentControl {
-	const { session, selfId, parentAgentId, selfDepth, signal } = services;
+	const { session, selfId, parentAgentId, selfDepth, sessionKey, signal } = services;
 
 	const assertLive = (): void => {
 		if (signal.aborted) {
@@ -98,7 +132,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			);
 		}
 	};
-	const tree = () => scopeTree(parentAgentId, selfId);
+	const tree = () => scopeTree(parentAgentId, selfId, sessionKey);
 	/** Settle `work` only while this control plane is live; abort wins over late admission. */
 	const raceLive = <T>(work: Promise<T>): Promise<T> => {
 		if (signal.aborted) {
@@ -140,7 +174,9 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			id: ref.id,
 			...(ref.history?.agent ? { agent: ref.history.agent } : {}),
 			status: ref.status as TaskRuntimeAgentSummary["status"],
-			running: getLiveExternalAgent(ref.id)?.handle.isRunning ?? AgentRegistry.global().isRunning(ref),
+			running:
+				getLiveExternalAgent(ref.id, { sessionKey: ref.sessionKey, refGeneration: ref.generation })?.handle
+					.isRunning ?? AgentRegistry.global().isRunning(ref),
 			...(ref.parentId ? { parentId: ref.parentId } : {}),
 			...(ref.activity ? { activity: ref.activity } : {}),
 		};
@@ -149,7 +185,12 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 	const grant = (): TaskRuntimeAgentControlGrant => ({
 		version: 1,
 		operations: ["list", "task", "send", "wait", "cancel", "status"],
-		scope: { rootAgentId: parentAgentId, visibility: "task-tree", maxDepth: AGENT_CONTROL_MAX_DEPTH },
+		scope: {
+			rootAgentId: parentAgentId,
+			visibility: "task-tree",
+			maxDepth: AGENT_CONTROL_MAX_DEPTH,
+			...(sessionKey ? { sessionKey } : {}),
+		},
 	});
 
 	return {
@@ -231,7 +272,11 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			// snapshot: newly admitted descendants match, removed senders do not.
 			const message = await IrcBus.global().wait(
 				selfId,
-				{ directOnly: true, ...(from ? { from } : {}), senderScope: { rootAgentId: parentAgentId, selfId } },
+				{
+					directOnly: true,
+					...(from ? { from } : {}),
+					senderScope: { rootAgentId: parentAgentId, selfId, ...(sessionKey ? { sessionKey } : {}) },
+				},
 				timeoutMs,
 				signal,
 			);

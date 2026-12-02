@@ -52,9 +52,10 @@ export interface IrcWaitFilter {
 /** Whether `agentId` is the scope's caller or one of its live descendants. */
 function inTaskScope(
 	registry: AgentRegistryApi,
-	scope: { readonly rootAgentId: string; readonly selfId: string },
+	scope: { readonly rootAgentId: string; readonly selfId: string; readonly sessionKey?: string },
 	agentId: string,
 ): boolean {
+	if (scope.sessionKey !== undefined && registry.get(agentId)?.sessionKey !== scope.sessionKey) return false;
 	const seen = new Set<string>();
 	let current: string | undefined = agentId;
 	while (current !== undefined && !seen.has(current)) {
@@ -384,7 +385,10 @@ export class IrcBus implements IrcBusApi {
 
 		// External task runtimes have no AgentSession; their live handle is the
 		// delivery surface for `write agent://<id>` while it exists.
-		const external = getLiveExternalAgent(message.to);
+		const external = getLiveExternalAgent(message.to, {
+			sessionKey: ref.sessionKey,
+			refGeneration: ref.generation,
+		});
 		if (external) {
 			try {
 				const delivery = await external.deliver(

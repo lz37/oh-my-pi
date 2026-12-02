@@ -4896,6 +4896,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			kind: agentKind,
 			parentId: options.parentAgentId,
 			parentSessionKey: options.parentSessionKey,
+			// The top-level session tree every ref in it shares: a subagent's
+			// recorded root, else this main session's own id.
+			sessionKey: options.rootSessionId ?? sessionManager.getSessionId(),
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running" as const,

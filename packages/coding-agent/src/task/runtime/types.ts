@@ -175,6 +175,8 @@ export interface TaskRuntimeAgentControlGrant {
 		readonly visibility: "task-tree";
 		/** Absolute task-depth cap: a spawn from an agent at this depth is refused. */
 		readonly maxDepth: number;
+		/** Stable top-level session tree this grant is limited to. */
+		readonly sessionKey?: string;
 	};
 }
 

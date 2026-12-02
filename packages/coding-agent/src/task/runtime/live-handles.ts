@@ -11,6 +11,10 @@ export interface LiveExternalAgent {
 	readonly agentId: string;
 	readonly runtimeId: string;
 	readonly parentAgentId?: string;
+	/** Top-level session tree that owns this handle. */
+	readonly sessionKey?: string;
+	/** Registry generation this handle was admitted for. */
+	readonly refGeneration?: number;
 	readonly handle: TaskRuntimeHandle;
 	/** Deliver an OMP message into the live handle; rejects when the handle is gone. */
 	deliver(
@@ -34,8 +38,20 @@ export function registerLiveExternalAgent(entry: LiveExternalAgent): () => void 
 	};
 }
 
-export function getLiveExternalAgent(agentId: string): LiveExternalAgent | undefined {
-	return live.get(agentId);
+export function getLiveExternalAgent(
+	agentId: string,
+	expected?: { readonly sessionKey?: string; readonly refGeneration?: number },
+): LiveExternalAgent | undefined {
+	const entry = live.get(agentId);
+	if (!entry) return undefined;
+	if (expected?.sessionKey !== undefined && entry.sessionKey !== expected.sessionKey) return undefined;
+	if (
+		expected?.refGeneration !== undefined &&
+		entry.refGeneration !== undefined &&
+		entry.refGeneration !== expected.refGeneration
+	)
+		return undefined;
+	return entry;
 }
 
 /** Test-only: drop every registered handle without running its dispose. */

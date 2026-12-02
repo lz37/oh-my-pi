@@ -38,6 +38,7 @@ const NATIVE_RUNTIME: TaskRuntime = Object.freeze({
 });
 
 interface RegisteredRuntime {
+	readonly id: string;
 	readonly runtime: TaskRuntime;
 	readonly owner: string;
 	/** Registration generation, bumped whenever the owner replaces or re-enables the runtime. */
@@ -46,6 +47,14 @@ interface RegisteredRuntime {
 	active: boolean;
 	/** Aborted when the runtime is unloaded or its extension is suspended. */
 	lifetime: AbortController;
+}
+
+/** One exact registry row, including the lifetime its holders observe. */
+export type TaskRuntimeCheckpointEntry = RegisteredRuntime;
+
+/** A restorable registry snapshot; rows are the live objects, not copies. */
+export interface TaskRuntimeCheckpoint {
+	readonly entries: readonly TaskRuntimeCheckpointEntry[];
 }
 
 /** One immutable view of a live registration. */
@@ -163,6 +172,7 @@ export class TaskRuntimeRegistry {
 
 	constructor() {
 		this.#runtimes.set(OMP_TASK_RUNTIME_ID, {
+			id: OMP_TASK_RUNTIME_ID,
 			runtime: NATIVE_RUNTIME,
 			owner: CORE_OWNER,
 			generation: this.#nextGeneration++,
@@ -193,6 +203,7 @@ export class TaskRuntimeRegistry {
 		}
 		existing?.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${runtime.id}" was replaced.`));
 		this.#runtimes.set(runtime.id, {
+			id: runtime.id,
 			runtime,
 			owner,
 			generation: this.#nextGeneration++,
@@ -231,6 +242,34 @@ export class TaskRuntimeRegistry {
 			} else {
 				entry.lifetime = new AbortController();
 			}
+		}
+	}
+
+	/** Snapshot every row (core included) for an exact rollback of a failed extension factory. */
+	checkpoint(): TaskRuntimeCheckpoint {
+		return { entries: [...this.#runtimes.values()] };
+	}
+
+	/**
+	 * Restore a {@link checkpoint} without re-registering or minting generations.
+	 * Rows added by the failed factory are removed and their lifetimes aborted;
+	 * checkpoint rows regain their exact active flag, generation, and lifetime.
+	 */
+	restore(checkpoint: TaskRuntimeCheckpoint): void {
+		const kept = new Set(checkpoint.entries.map(entry => entry.id));
+		for (const [id, entry] of this.#runtimes) {
+			if (kept.has(id)) continue;
+			this.#runtimes.delete(id);
+			if (entry.owner !== CORE_OWNER) {
+				entry.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${id}" was rolled back.`));
+			}
+		}
+		for (const entry of checkpoint.entries) {
+			const current = this.#runtimes.get(entry.id);
+			if (current && current !== entry) {
+				current.lifetime.abort(new TaskRuntimeError("unsupported", `Task runtime "${entry.id}" was rolled back.`));
+			}
+			this.#runtimes.set(entry.id, entry);
 		}
 	}
 
