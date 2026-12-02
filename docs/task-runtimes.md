@@ -15,6 +15,38 @@ Native agents are unchanged. Every agent without `runtime` frontmatter (or an
 `omp` override) stays on the in-process executor with the same lifecycle, tests,
 and UI.
 
+## Scope / non-goals (v1 freeze)
+
+This is the v1 contract. A path listed as out of scope is rejected or fails
+closed; it is not partially implemented.
+
+**In scope**
+
+- Generic external `TaskRuntime` seam; the native OMP path is unchanged.
+- Explicit user-level runtime selection only; a project cannot silently route
+  an agent to an executable runtime.
+- A thin external agent inside one owning session, with the complete
+  agent-facing call surface in that session.
+- Correct final identity, admission settlement, cancellation, and cleanup.
+- Session-owned registration without leaks and without aborting unrelated
+  work.
+- Model identity and fail-loud selection, environment allowlist, frame bounds,
+  and permissions that fail closed.
+- A thin adaptor; core makes no live `agy` claim.
+
+**Out of scope for v1**
+
+- Cross-session external-agent mesh or visibility, or a global
+  `MAIN_AGENT_ID` redesign; cross-session access is isolated or rejected.
+- Worker-homed external tasks; rejected before launch.
+- Cold revival of external agents; unsupported and non-resumable.
+- Speculative external launch; rejected or failed closed.
+- Full Hub focus or full `AgentRegistry` parity; read-only/optional display
+  only.
+- Full generic factory transaction semantics beyond no leaks and no aborting
+  unrelated work.
+- A2A and permissions UI.
+
 ## Core vs adaptor
 
 | Concern | Core (`packages/coding-agent`) | Adaptor (separate repo) |
@@ -139,8 +171,8 @@ export default function (pi: ExtensionAPI) {
 
 `pi.unregisterTaskRuntime(id)` removes it. `"omp"` is reserved; external
 runtimes must declare `promptOwnership: "remote"`, a non-`omp-registry`
-`modelSelection`, and `nativeRevival`/`focusableSession` false. A factory that
-throws has its runtime registrations rolled back.
+`modelSelection`, and `nativeRevival`/`focusableSession`/`speculativeLaunch`
+false. A factory that throws has its runtime registrations rolled back.
 
 ### Selecting a runtime
 

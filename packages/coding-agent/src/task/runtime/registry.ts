@@ -153,6 +153,11 @@ function assertExternalThinness(id: string, capabilities: TaskRuntimeCapabilitie
 	if (capabilities.focusableSession) {
 		throw new TypeError(`registerTaskRuntime: external runtime "${id}" must declare focusableSession false`);
 	}
+	if (capabilities.speculativeLaunch) {
+		throw new TypeError(
+			`registerTaskRuntime: external runtime "${id}" must declare speculativeLaunch false; v1 does not launch external runtimes speculatively`,
+		);
+	}
 }
 
 export class TaskRuntimeRegistry {

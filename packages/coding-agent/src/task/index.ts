@@ -1095,28 +1095,22 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<SpawnRun | undefined> {
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
-		let external = false;
 		try {
 			const preflight = await this.#resolveSpawnPreflight(spawn);
-			// An external runtime that did not opt into speculation must be
-			// launched only after the call commits: starting it here would run a
-			// discarded item. `speculativeLaunch` is the adaptor's declaration.
-			if (preflight.external && preflight.runtimeCapabilities.speculativeLaunch !== true) return undefined;
+			// External runtimes are never launched speculatively in v1: a
+			// discarded external item would already have spent or changed state
+			// remotely, and the adaptor cannot undo that. `speculativeLaunch` is
+			// rejected at registration for the same reason.
+			if (preflight.external) return undefined;
 			blocking = preflight.effectiveAgent.blocking === true;
-			external = preflight.external;
 		} catch {
 			return undefined;
 		}
 		const detached =
 			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
-		let agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
-		const externalIdReservation = external ? reserveExternalAgentId(agentId) : undefined;
-		if (externalIdReservation) agentId = externalIdReservation.id;
-		if (signal.aborted) {
-			externalIdReservation?.release();
-			return undefined;
-		}
-		return this.#launch({ toolCallId, params: spawn, index, agentId, detached, externalIdReservation });
+		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
+		if (signal.aborted) return undefined;
+		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
 	}
 
 	#getSpawnSemaphore(): Semaphore {

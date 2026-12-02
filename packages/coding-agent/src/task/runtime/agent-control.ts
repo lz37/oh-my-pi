@@ -53,6 +53,8 @@ export interface ExternalAgentControlServices {
 interface ScopeTree {
 	readonly ids: ReadonlySet<string>;
 	readonly depthOf: (id: string) => number;
+	/** The scope root exists under a different session key; every operation fails closed. */
+	readonly closed?: boolean;
 }
 
 /** Build the task tree rooted at `rootId` (parent/child links), plus the caller itself. */
@@ -61,6 +63,12 @@ function scopeTree(rootId: string, selfId: string, sessionKey?: string): ScopeTr
 	// Session ownership filters the global registry first; ancestry then keeps
 	// the grant rooted at this spawner. A nested external agent must not see a
 	// sibling subtree that merely shares the same top-level session.
+	const rootRef = refs.find(ref => ref.id === rootId);
+	if (sessionKey !== undefined && rootRef && rootRef.sessionKey !== sessionKey) {
+		// Never synthesize access to another session's root: v1 isolates or
+		// rejects cross-session control rather than redesigning global ids.
+		return { ids: new Set(), depthOf: () => Number.POSITIVE_INFINITY, closed: true };
+	}
 	const scoped =
 		sessionKey === undefined ? refs : refs.filter(ref => ref.sessionKey === sessionKey || ref.id === selfId);
 	const children = new Map<string, string[]>();
@@ -106,6 +114,16 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 		}
 	};
 	const tree = () => scopeTree(parentAgentId, selfId, sessionKey);
+	const assertScopeOpen = (): ScopeTree => {
+		const current = tree();
+		if (current.closed) {
+			throw new TaskRuntimeError(
+				"preflight",
+				`Control plane for "${selfId}" is closed: its scope root "${parentAgentId}" belongs to another session.`,
+			);
+		}
+		return current;
+	};
 	/** Settle `work` only while this control plane is live; abort wins over late admission. */
 	const raceLive = <T>(work: Promise<T>): Promise<T> => {
 		if (signal.aborted) {
@@ -132,8 +150,11 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 		return promise;
 	};
 	const assertInScope = (agentId: string): void => {
-		if (agentId === selfId) return;
-		if (!tree().ids.has(agentId)) {
+		if (agentId === selfId) {
+			assertScopeOpen();
+			return;
+		}
+		if (!assertScopeOpen().ids.has(agentId)) {
 			throw new TaskRuntimeError(
 				"preflight",
 				`Agent "${agentId}" is outside this external runtime's task tree (scope root "${parentAgentId}").`,
@@ -155,22 +176,25 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 		};
 	};
 
-	const grant = (): TaskRuntimeAgentControlGrant => ({
-		version: 1,
-		operations: ["list", "task", "send", "wait", "cancel", "status"],
-		scope: {
-			rootAgentId: parentAgentId,
-			visibility: "task-tree",
-			maxDepth: AGENT_CONTROL_MAX_DEPTH,
-			...(sessionKey ? { sessionKey } : {}),
-		},
-	});
+	const grant = (): TaskRuntimeAgentControlGrant => {
+		const current = tree();
+		return {
+			version: 1,
+			operations: current.closed ? [] : ["list", "task", "send", "wait", "cancel", "status"],
+			scope: {
+				rootAgentId: parentAgentId,
+				visibility: "task-tree",
+				maxDepth: current.closed ? 0 : AGENT_CONTROL_MAX_DEPTH,
+				...(sessionKey ? { sessionKey } : {}),
+			},
+		};
+	};
 
 	return {
 		grant,
 		async list() {
 			assertLive();
-			const allowed = tree().ids;
+			const allowed = assertScopeOpen().ids;
 			const rows: TaskRuntimeAgentSummary[] = [];
 			for (const ref of AgentRegistry.global().list()) {
 				if (!allowed.has(ref.id) || ref.kind === "advisor") continue;
@@ -181,6 +205,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 		},
 		async task(request: TaskRuntimeAgentTaskRequest) {
 			assertLive();
+			assertScopeOpen();
 			const agent = request.agent?.trim();
 			const task = request.task?.trim();
 			if (!agent) throw new TaskRuntimeError("preflight", "agent_task requires a non-empty agent name.");
@@ -228,6 +253,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 		},
 		async wait(request: TaskRuntimeAgentWaitRequest = {}): Promise<TaskRuntimeAgentWaitResult> {
 			assertLive();
+			assertScopeOpen();
 			const requested = request.agentId?.trim();
 			if (requested && requested !== selfId) {
 				throw new TaskRuntimeError(

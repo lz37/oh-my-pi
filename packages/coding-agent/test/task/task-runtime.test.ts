@@ -664,6 +664,9 @@ describe("task runtime registry", () => {
 		expect(() =>
 			registry.register(fakeRuntime({ id: "c", caps: capabilities({ nativeRevival: true }) }), "ext"),
 		).toThrow(/nativeRevival false/);
+		expect(() =>
+			registry.register(fakeRuntime({ id: "d", caps: capabilities({ speculativeLaunch: true }) }), "ext"),
+		).toThrow(/speculativeLaunch false/);
 	});
 });
 
@@ -2448,7 +2451,9 @@ describe("agent-control plane", () => {
 		const idsA = (await a.control.list()).map(row => row.id);
 		expect(idsA).toEqual(expect.arrayContaining(["ExternalA", "SiblingA"]));
 		expect(idsA).not.toContain("ExternalB");
-		expect((await b.control.list()).map(row => row.id)).not.toContain("ExternalA");
+		// "Main" is owned by session-a after the second top-level registration,
+		// so session-b's control plane fails closed rather than borrowing it.
+		await expect(b.control.list()).rejects.toThrow(/belongs to another session/);
 
 		await expect(a.control.status({ agentId: "SiblingA" })).resolves.toMatchObject({ id: "SiblingA" });
 		await expect(a.control.status({ agentId: "ExternalB" })).rejects.toThrow(/outside/);
@@ -2511,6 +2516,34 @@ describe("agent-control plane", () => {
 		expect(b.control.grant().scope.sessionKey).toBe("session-b");
 		release();
 		releaseChild();
+	});
+
+	it("fails closed when the scope root belongs to another session", async () => {
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Main", displayName: "Main", kind: "main", sessionKey: "session-b", session: null });
+		registry.register({
+			id: "ExternalA",
+			displayName: "ExternalA",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-a",
+			session: null,
+		});
+		const control = controlFor("ExternalA", "Main", 1, "session-a").control;
+		await expect(control.list()).rejects.toThrow(/belongs to another session/);
+		await expect(control.status({ agentId: "Main" })).rejects.toThrow(/belongs to another session/);
+		await expect(control.status({ agentId: "ExternalA" })).rejects.toThrow(/belongs to another session/);
+		await expect(control.send({ agentId: "Main", message: "cross" })).resolves.toMatchObject({
+			outcome: "rejected",
+		});
+		await expect(control.send({ agentId: "ExternalA", message: "self" })).resolves.toMatchObject({
+			outcome: "rejected",
+		});
+		await expect(control.wait({ timeoutMs: 1 })).rejects.toThrow(/belongs to another session/);
+		await expect(control.cancel({ agentId: "Main" })).rejects.toThrow(/belongs to another session/);
+		await expect(control.task({ agent: "worker", task: "work" })).rejects.toThrow(/belongs to another session/);
+		expect(control.grant().operations).toEqual([]);
+		expect(control.grant().scope.maxDepth).toBe(0);
 	});
 
 	it("keeps nested external agents to their own parent subtree", async () => {
