@@ -35,7 +35,12 @@ export interface IrcWaitFilter {
 	 * can never consume mail outside its grant, and newly admitted descendants
 	 * are accepted while removed senders are rejected.
 	 */
-	senderScope?: { readonly rootAgentId: string; readonly selfId: string };
+	senderScope?: {
+		readonly rootAgentId: string;
+		readonly selfId: string;
+		/** Top-level session tree the waiter's grant belongs to. */
+		readonly sessionKey?: string;
+	};
 	/**
 	 * Skip broadcast legs and progress notes, which ask the waiter nothing: they
 	 * reach it through ordinary delivery, a non-interrupting aside when it is busy.
@@ -69,7 +74,15 @@ function inTaskScope(
 /** Whether a bus wait under `filter` consumes `msg`. */
 function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage, registry: AgentRegistryApi): boolean {
 	if (filter.from !== undefined && msg.from !== filter.from) return false;
-	if (filter.senderScope !== undefined && !inTaskScope(registry, filter.senderScope, msg.from)) return false;
+	const scope = filter.senderScope;
+	if (scope) {
+		if (!inTaskScope(registry, scope, msg.from)) return false;
+		if (scope.sessionKey !== undefined) {
+			if (registry.get(scope.selfId)?.sessionKey !== scope.sessionKey) return false;
+			const root = registry.get(scope.rootAgentId);
+			if (root !== undefined && root.sessionKey !== scope.sessionKey) return false;
+		}
+	}
 	if (!filter.directOnly || (!msg.broadcast && !msg.progress)) return true;
 	return !msg.progress && (filter.repliesFrom?.includes(msg.from) ?? false);
 }
@@ -112,6 +125,12 @@ export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
 	localOnly?: boolean;
 	/** Transport-local override for a live external recipient's delivery mode. */
 	deliveryMode?: "steer" | "aside" | "followUp";
+	/**
+	 * Top-level session of the caller when the sender id alone is ambiguous
+	 * (independent SDK sessions both name their root `Main`). External direct
+	 * delivery requires it to match the live handle's owning session.
+	 */
+	callerSessionKey?: string;
 };
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
@@ -133,7 +152,7 @@ export interface IrcBusApi {
 		options?: { drainPending?: boolean },
 	): Promise<IrcMessage | null>;
 	/** Consume the oldest pending message for `agentId` (optionally from `from`). */
-	take(agentId: string, from?: string): IrcMessage | undefined;
+	take(agentId: string, from?: string, sessionKey?: string): IrcMessage | undefined;
 	/** Hold a direct message for a spawned agent that has not started yet; its run takes it on start. */
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage;
 	/** Unread count for the local Agent Hub overlay. */
@@ -214,12 +233,16 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, deliveryMode, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
+	async send({ localOnly, deliveryMode, callerSessionKey, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly, deliveryMode });
+		const receipt = await this.#deliver(message, {
+			localOnly,
+			deliveryMode,
+			callerSessionKey,
+		});
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -313,7 +336,11 @@ export class IrcBus implements IrcBusApi {
 
 	async #deliver(
 		message: IrcMessage,
-		options: { localOnly?: boolean; deliveryMode?: "steer" | "aside" | "followUp" },
+		options: {
+			localOnly?: boolean;
+			deliveryMode?: "steer" | "aside" | "followUp";
+			callerSessionKey?: string;
+		},
 	): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
@@ -390,6 +417,14 @@ export class IrcBus implements IrcBusApi {
 			refGeneration: ref.generation,
 		});
 		if (external) {
+			const callerSessionKey = options.callerSessionKey ?? this.#registry.get(message.from)?.sessionKey;
+			if (ref.sessionKey === undefined || callerSessionKey === undefined || callerSessionKey !== ref.sessionKey) {
+				return {
+					to: message.to,
+					outcome: "failed",
+					error: `Refused: external agent "${message.to}" belongs to a different session than "${message.from}".`,
+				};
+			}
 			try {
 				const delivery = await external.deliver(
 					{ from: message.from, body: message.body, replyTo: message.replyTo, progress: message.progress },
@@ -462,6 +497,10 @@ export class IrcBus implements IrcBusApi {
 		const { promise, resolve, reject } = Promise.withResolvers<IrcMessage | null>();
 		let timer: NodeJS.Timeout | undefined;
 		let onAbort: (() => void) | undefined;
+		let unsubscribeScope: (() => void) | undefined;
+		const scope = filter.senderScope;
+		const initialRoot = scope ? this.#registry.get(scope.rootAgentId) : undefined;
+		const initialSelf = scope ? this.#registry.get(scope.selfId) : undefined;
 
 		const settle = (
 			outcome: { kind: "message"; msg: IrcMessage } | { kind: "timeout" } | { kind: "abort"; error: Error },
@@ -479,6 +518,7 @@ export class IrcBus implements IrcBusApi {
 		const cleanup = (): void => {
 			this.#removeWaiter(agentId, waiter);
 			clearTimeout(timer);
+			unsubscribeScope?.();
 			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
 		};
 
@@ -507,6 +547,19 @@ export class IrcBus implements IrcBusApi {
 			this.#waiters.set(agentId, waiters);
 		}
 		waiters.push(waiter);
+		if (scope) {
+			unsubscribeScope = this.#registry.onChange(() => {
+				const self = this.#registry.get(scope.selfId);
+				const root = this.#registry.get(scope.rootAgentId);
+				const closed =
+					(initialSelf !== undefined && self !== initialSelf) ||
+					(initialRoot !== undefined && root !== initialRoot) ||
+					(scope.sessionKey !== undefined &&
+						(self?.sessionKey !== scope.sessionKey ||
+							(root !== undefined && root.sessionKey !== scope.sessionKey)));
+				if (closed) settle({ kind: "abort", error: new Error("IRC wait scope closed") });
+			});
+		}
 
 		return promise;
 	}
@@ -517,8 +570,13 @@ export class IrcBus implements IrcBusApi {
 	 * atomic step `wait` performs on entry, exposed for callers that must not
 	 * block without draining the entire backlog.
 	 */
-	take(agentId: string, from?: string): IrcMessage | undefined {
-		return this.#takeFromMailbox(agentId, msg => from === undefined || msg.from === from);
+	take(agentId: string, from?: string, sessionKey?: string): IrcMessage | undefined {
+		return this.#takeFromMailbox(
+			agentId,
+			msg =>
+				(from === undefined || msg.from === from) &&
+				(sessionKey === undefined || this.#registry.get(msg.from)?.sessionKey === sessionKey),
+		);
 	}
 
 	/** Unread count for the local Agent Hub overlay. */

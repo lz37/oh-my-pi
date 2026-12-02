@@ -222,6 +222,8 @@ export interface StructuredSubagentRequest {
 	 * it a second time. Released after admission or on terminal failure.
 	 */
 	externalIdReservation?: ExternalAgentIdReservation;
+	/** This spawn began as a speculative launch; external runtimes fail closed here too. */
+	speculative?: boolean;
 	/**
 	 * Invoked instead of immediate cleanup when a temporary artifacts
 	 * directory is retained (`retainArtifacts`). Callers that outlive this
@@ -823,11 +825,15 @@ export interface ExternalAgentIdReservation {
 	release(): void;
 }
 
-/** Reserve a process-global id for an external handle; never overwrite an existing ref. */
-export function reserveExternalAgentId(base: string): ExternalAgentIdReservation {
+/** Reserve a process-global id for an external handle; never overwrite an existing ref or caller-owned name. */
+export function reserveExternalAgentId(base: string, isTaken?: (id: string) => boolean): ExternalAgentIdReservation {
 	const registry = AgentRegistry.global();
 	let candidate = base;
 	for (let n = 2; ; n++) {
+		if (isTaken?.(candidate)) {
+			candidate = `${base}-${n}`;
+			continue;
+		}
 		const token = registry.reserveLaunch(candidate);
 		if (token && !registry.get(candidate)) {
 			let released = false;
@@ -1166,6 +1172,12 @@ function describeSalvagedWork(result: SingleResult): string {
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
+	if (request.speculative === true && policy.external) {
+		throw new StructuredSubagentError(
+			"preflight",
+			`External runtime "${policy.runtimeId}" cannot be launched speculatively; v1 requires the task call to commit first.`,
+		);
+	}
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";

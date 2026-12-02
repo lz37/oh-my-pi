@@ -28,6 +28,7 @@ import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
+import { getLiveExternalAgent } from "../task/runtime/live-handles";
 import { executeSend, isIrcEnabled } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
@@ -395,8 +396,14 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// A spawn waiting for a slot (or still opening its session) has a job but
 		// no live session yet: hold the message for its run to take on start.
 		const recipient = registry.get(to);
+		const liveExternal = recipient
+			? getLiveExternalAgent(to, {
+					sessionKey: recipient.sessionKey,
+					refGeneration: recipient.generation,
+				})
+			: undefined;
 		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running")
+			recipient?.session || liveExternal || (recipient && recipient.status !== "running")
 				? undefined
 				: session.asyncJobManager?.getJob(to);
 		if (startingJob?.agentId === to && startingJob.status === "running") {
@@ -406,8 +413,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				details: { message: { op: "send", from: senderId, to } },
 			};
 		}
+		const callerSessionKey =
+			session.getRootSessionId?.() ?? session.getSessionId?.() ?? session.getAgentSession?.()?.instanceKey;
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
+			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), callerSessionKey },
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;

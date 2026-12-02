@@ -314,6 +314,7 @@ import { AgentOutputManager } from "./task/output-manager";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
+import { disposeLiveExternalAgentsForSession } from "./task/runtime/live-handles";
 import { isScoutSpawnable } from "./task/spawn-policy";
 import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "./task/task-details";
@@ -5798,6 +5799,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// caller (CLI/ACP) keeps its registrations for the next session that reuses
 		// it; that owner is responsible for the final disposal.
 		session.addDisposer(unsubscribeTaskRuntimeSync);
+		// An idle external handle outlives its initial turn. Closing the exact
+		// spawning AgentSession must dispose only that owner's handles, even
+		// when a preloaded extension runtime itself is left for a caller.
+		session.addDisposer(() => disposeLiveExternalAgentsForSession(session.instanceKey, "Owner session closed"));
 		if (ownsTaskRuntimes) {
 			session.addDisposer(() => extensionsResult.runtime.disposeTaskRuntimes?.());
 		}

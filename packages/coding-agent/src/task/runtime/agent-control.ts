@@ -242,6 +242,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 					from: selfId,
 					to: target,
 					body,
+					...(sessionKey ? { callerSessionKey: sessionKey } : {}),
 					...(mode ? { deliveryMode: mode } : {}),
 				});
 				return receipt.outcome === "failed"
@@ -291,7 +292,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			if (target === selfId) throw new TaskRuntimeError("preflight", "Cannot cancel yourself.");
 			const reason = request.reason?.trim().slice(0, 200);
 			if (reason) logger.debug("agent_cancel requested with a diagnostic reason", { target, reason });
-			const outcome = await cancelAgentRegistration(session, selfId, target, AGENT_KILL_LABEL);
+			const outcome = await cancelAgentRegistration(session, selfId, target, AGENT_KILL_LABEL, sessionKey);
 			return reason ? { ...outcome, message: `${outcome.message} Reason: ${reason}` } : outcome;
 		},
 		async status(request: { agentId: string }) {

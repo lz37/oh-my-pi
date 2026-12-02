@@ -1053,6 +1053,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId?: string;
 		detached: boolean;
 		externalIdReservation?: ExternalAgentIdReservation;
+		speculative?: boolean;
 	}): SpawnRun {
 		const { agentId } = spawn;
 		const onWakeJob =
@@ -1069,6 +1070,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.index,
 					spawn.detached,
 					spawn.externalIdReservation,
+					spawn.speculative === true,
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
@@ -1110,7 +1112,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
-		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+		return this.#launch({ toolCallId, params: spawn, index, agentId, detached, speculative: true });
 	}
 
 	#getSpawnSemaphore(): Semaphore {
@@ -1340,7 +1342,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const baseAgentId =
 				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
 			const externalIdReservation =
-				run?.identity.externalIdReservation ?? (policy.external ? reserveExternalAgentId(baseAgentId) : undefined);
+				run?.identity.externalIdReservation ??
+				(policy.external
+					? reserveExternalAgentId(baseAgentId, id => manager?.getJob(id) !== undefined)
+					: undefined);
 			const agentId = externalIdReservation?.id ?? baseAgentId;
 			const assignment = spawnAssignment(item);
 			spawns.push({
@@ -2019,6 +2024,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		spawnIndex = 0,
 		detached = false,
 		externalIdReservation?: ExternalAgentIdReservation,
+		speculative = false,
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
@@ -2052,6 +2058,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				// path did not pre-reserve one. Do not treat it as a HUD description.
 				identity: { id: preAllocatedId, label: params.name },
 				externalIdReservation,
+				...(speculative ? { speculative: true } : {}),
 				index: spawnIndex,
 				parentToolCallId: toolCallId,
 				detached,

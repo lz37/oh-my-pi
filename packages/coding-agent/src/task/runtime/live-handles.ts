@@ -13,6 +13,8 @@ export interface LiveExternalAgent {
 	readonly parentAgentId?: string;
 	/** Top-level session tree that owns this handle. */
 	readonly sessionKey?: string;
+	/** Exact spawning AgentSession; session close disposes only its own handles. */
+	readonly ownerSessionKey?: string;
 	/** Registry generation this handle was admitted for. */
 	readonly refGeneration?: number;
 	readonly handle: TaskRuntimeHandle;
@@ -52,6 +54,19 @@ export function getLiveExternalAgent(
 	)
 		return undefined;
 	return entry;
+}
+
+/** Dispose every live external handle owned by one closing AgentSession. */
+export async function disposeLiveExternalAgentsForSession(
+	ownerSessionKey: string | undefined,
+	reason = "Owner session closed",
+): Promise<void> {
+	if (!ownerSessionKey) return;
+	const targets = [...live.values()].filter(entry => entry.ownerSessionKey === ownerSessionKey);
+	await Promise.allSettled(targets.map(entry => entry.dispose(reason)));
+	for (const entry of targets) {
+		if (live.get(entry.agentId) === entry) live.delete(entry.agentId);
+	}
 }
 
 /** Test-only: drop every registered handle without running its dispose. */

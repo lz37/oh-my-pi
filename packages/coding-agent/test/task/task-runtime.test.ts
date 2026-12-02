@@ -14,6 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createExternalAgentControl } from "@oh-my-pi/pi-coding-agent/task/runtime/agent-control";
 import { runExternalSubagent } from "@oh-my-pi/pi-coding-agent/task/runtime/external-runner";
 import {
+	disposeLiveExternalAgentsForSession,
 	getLiveExternalAgent,
 	registerLiveExternalAgent,
 	resetLiveExternalAgentsForTests,
@@ -144,6 +145,7 @@ function session(
 		hasUI: false,
 		settings: Settings.isolated({ "task.maxRecursionDepth": 2, ...config }),
 		getSessionFile: () => null,
+		getSessionId: () => "session-test",
 		getSessionSpawns: () => "*",
 		getSessionAgents: () => sessionAgents,
 		getPlanModeState: () => undefined,
@@ -422,11 +424,18 @@ describe("task runtime registry", () => {
 			keepAlive: false,
 		});
 		const run = await started.promise;
+		let replacementDisposals = 0;
+		const replacement = {
+			...fakeRuntime({ id: "active-runtime" }),
+			dispose: async () => {
+				replacementDisposals += 1;
+			},
+		};
 		try {
 			await expect(
 				loadExtensionFromFactory(
 					pi => {
-						pi.registerTaskRuntime(fakeRuntime({ id: "active-runtime" }));
+						pi.registerTaskRuntime(replacement);
 						throw new Error("late replacement failed");
 					},
 					"/tmp",
@@ -436,6 +445,7 @@ describe("task runtime registry", () => {
 				),
 			).rejects.toThrow(/late replacement failed/);
 			expect(run.signal.aborted).toBe(false);
+			expect(replacementDisposals).toBe(1);
 			const after = extension.taskRuntimeRegistry.binding("active-runtime");
 			expect(after).toMatchObject({
 				runtime: activeRuntime,
@@ -820,6 +830,30 @@ describe("external runtime policy", () => {
 		expect(userPolicy.external).toBe(true);
 	});
 
+	it("refuses an external runtime at the speculative launch boundary", async () => {
+		let spawned = false;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: () => {
+					spawned = true;
+				},
+			}),
+			"ext",
+		);
+		await expect(
+			resolveEffectiveSubagentPolicy(request()).then(() =>
+				runStructuredSubagent({
+					session: session(),
+					invocationKind: "task",
+					assignment: "speculative external",
+					agent: "remote",
+					speculative: true,
+				}),
+			),
+		).rejects.toThrow(/cannot be launched speculatively/);
+		expect(spawned).toBe(false);
+	});
+
 	it("rejects an agent already in the carried ancestry", async () => {
 		await expect(
 			resolveEffectiveSubagentPolicy(
@@ -874,6 +908,51 @@ describe("external runtime driver", () => {
 		expect(result.outputPath).toBe(path.join(artifactsDir, "Remote.md"));
 		expect(await Bun.file(result.outputPath!).text()).toBe("Final answer.");
 		expect(progress.some(update => update.currentTool === "read")).toBe(true);
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("drains parked same-session mail into a retained external handle", async () => {
+		const delivered = Promise.withResolvers<string>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onDeliver: async (message, mode) => {
+					delivered.resolve(`${mode}:${message.body}`);
+					return { outcome: "injected" };
+				},
+			}),
+			"ext",
+		);
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			sessionKey: "session-test",
+			session: null,
+		});
+		IrcBus.global().park({ from: "Parent", to: "Remote", body: "parked follow-up" });
+		const policy = await resolveEffectiveSubagentPolicy(request());
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-park-"));
+		await runExternalSubagent({
+			request: request(),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		expect(await delivered.promise).toBe("followUp:parked follow-up");
 		await fs.rm(artifactsDir, { recursive: true, force: true });
 	});
 
@@ -1110,7 +1189,12 @@ describe("external runtime driver", () => {
 				status: async () => undefined,
 			},
 		});
-		const receipt = await IrcBus.global().send({ from: "Parent", to: "Remote", body: "follow up" });
+		const receipt = await IrcBus.global().send({
+			from: "Parent",
+			to: "Remote",
+			body: "follow up",
+			callerSessionKey: "session-test",
+		});
 		expect(receipt.outcome).toBe("injected");
 		// The reconciled handle is already running its queued follow-up, so the
 		// bus delivers this message as an aside, not a fresh follow-up turn.
@@ -1163,7 +1247,12 @@ describe("external runtime driver", () => {
 				status: async () => undefined,
 			},
 		});
-		await IrcBus.global().send({ from: "Parent", to: "Remote", body: "follow up" });
+		await IrcBus.global().send({
+			from: "Parent",
+			to: "Remote",
+			body: "follow up",
+			callerSessionKey: "session-test",
+		});
 		handleStatus = "failed";
 		host?.emit({ type: "status", status: "running" });
 		await disposed.promise;
@@ -1514,7 +1603,12 @@ describe("external runtime driver", () => {
 				status: async () => undefined,
 			},
 		});
-		const receipt = await IrcBus.global().send({ from: "Parent", to: "Remote", body: "queued follow-up" });
+		const receipt = await IrcBus.global().send({
+			from: "Parent",
+			to: "Remote",
+			body: "queued follow-up",
+			callerSessionKey: "session-test",
+		});
 		expect(receipt.outcome).toBe("injected");
 		// The idle edge raised during the hand-off re-armed the reaper; the
 		// later receipt must not clear it, so the TTL still retires the handle.
@@ -2236,7 +2330,10 @@ describe("agent-control plane", () => {
 	function controlFor(selfId: string, parentAgentId: string, selfDepth = 1, sessionKey?: string) {
 		const spawns: string[] = [];
 		const control = createExternalAgentControl({
-			session: Object.assign(session(), { agentRegistry: AgentRegistry.global() }),
+			session: Object.assign(session(), {
+				agentRegistry: AgentRegistry.global(),
+				getSessionId: () => sessionKey ?? null,
+			}),
 			selfId,
 			parentAgentId,
 			selfDepth,
@@ -2252,12 +2349,20 @@ describe("agent-control plane", () => {
 	}
 
 	it("scopes the task tree, authorizes each semantic operation, and stays transport-agnostic", async () => {
-		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
+		const sessionKey = "session-control";
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			sessionKey,
+			session: null,
+		});
 		AgentRegistry.global().register({
 			id: "Sibling",
 			displayName: "Sibling",
 			kind: "sub",
 			parentId: "Parent",
+			sessionKey,
 			session: null,
 		});
 		AgentRegistry.global().register({
@@ -2265,13 +2370,20 @@ describe("agent-control plane", () => {
 			displayName: "Remote",
 			kind: "sub",
 			parentId: "Parent",
+			sessionKey,
 			session: null,
 		});
-		AgentRegistry.global().register({ id: "Other", displayName: "Other", kind: "main", session: null });
+		AgentRegistry.global().register({
+			id: "Other",
+			displayName: "Other",
+			kind: "main",
+			sessionKey: "session-other",
+			session: null,
+		});
 
 		// Two differently shaped adaptor transports over the same core semantics.
-		const transportA = controlFor("Remote", "Parent");
-		const transportB = controlFor("Remote", "Parent");
+		const transportA = controlFor("Remote", "Parent", 1, sessionKey);
+		const transportB = controlFor("Remote", "Parent", 1, sessionKey);
 		const shapeA = {
 			listAgents: () => transportA.control.list(),
 			agentTask: (request: { agent: string; task: string }) => transportA.control.task(request),
@@ -2301,9 +2413,13 @@ describe("agent-control plane", () => {
 		expect(await transportA.control.send({ agentId: "Other", message: "hi" })).toMatchObject({
 			outcome: "rejected",
 		});
+		const siblingRef = AgentRegistry.global().get("Sibling");
+		if (!siblingRef) throw new Error("sibling must register");
 		const releaseSibling = registerLiveExternalAgent({
 			agentId: "Sibling",
 			runtimeId: "fake",
+			sessionKey,
+			refGeneration: siblingRef.generation,
 			handle: {} as never,
 			deliver: async () => ({ outcome: "injected" }),
 			dispose: async () => {},
@@ -2315,12 +2431,20 @@ describe("agent-control plane", () => {
 	});
 
 	it("forwards a requested delivery mode and keeps a cancel reason in its result", async () => {
-		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
+		const sessionKey = "session-mode";
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			sessionKey,
+			session: null,
+		});
 		AgentRegistry.global().register({
 			id: "Sibling",
 			displayName: "Sibling",
 			kind: "sub",
 			parentId: "Parent",
+			sessionKey,
 			session: null,
 		});
 		AgentRegistry.global().register({
@@ -2328,6 +2452,7 @@ describe("agent-control plane", () => {
 			displayName: "Remote",
 			kind: "sub",
 			parentId: "Parent",
+			sessionKey,
 			session: null,
 		});
 		AgentRegistry.global().register({
@@ -2335,12 +2460,18 @@ describe("agent-control plane", () => {
 			displayName: "Child",
 			kind: "sub",
 			parentId: "Remote",
+			sessionKey,
 			session: null,
 		});
+		const siblingRef = AgentRegistry.global().get("Sibling");
+		const childRef = AgentRegistry.global().get("Child");
+		if (!siblingRef || !childRef) throw new Error("control test refs must register");
 		const modes: string[] = [];
 		const releaseSibling = registerLiveExternalAgent({
 			agentId: "Sibling",
 			runtimeId: "fake",
+			sessionKey,
+			refGeneration: siblingRef.generation,
 			handle: {} as never,
 			deliver: async (_message, mode) => {
 				modes.push(mode);
@@ -2352,13 +2483,15 @@ describe("agent-control plane", () => {
 		const releaseChild = registerLiveExternalAgent({
 			agentId: "Child",
 			runtimeId: "fake",
+			sessionKey,
+			refGeneration: childRef.generation,
 			handle: {} as never,
 			deliver: async () => ({ outcome: "injected" }),
 			dispose: async reason => {
 				disposeReasons.push(reason);
 			},
 		});
-		const { control } = controlFor("Remote", "Parent");
+		const { control } = controlFor("Remote", "Parent", 1, sessionKey);
 		await expect(control.send({ agentId: "Sibling", message: "hi", mode: "steer" })).resolves.toMatchObject({
 			outcome: "injected",
 		});
@@ -2514,8 +2647,44 @@ describe("agent-control plane", () => {
 		expect(disposed).toBe(true);
 		expect(a.control.grant().scope.sessionKey).toBe("session-a");
 		expect(b.control.grant().scope.sessionKey).toBe("session-b");
+
+		let bDisposed = false;
+		const releaseB = registerLiveExternalAgent({
+			agentId: "ExternalB",
+			runtimeId: "fake",
+			sessionKey: "session-b",
+			refGeneration: refB.generation,
+			handle: {} as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async () => {
+				bDisposed = true;
+			},
+		});
+		expect(await IrcBus.global().send({ from: "ExternalA", to: "ExternalB", body: "cross-session" })).toMatchObject({
+			outcome: "failed",
+		});
+		expect(await IrcBus.global().send({ from: "Main", to: "ExternalB", body: "ambiguous main" })).toMatchObject({
+			outcome: "failed",
+		});
+		expect(await IrcBus.global().send({ from: "Anonymous", to: "ExternalB", body: "caller-less" })).toMatchObject({
+			outcome: "failed",
+		});
+		expect(await IrcBus.global().send({ from: "ExternalA", to: "SiblingA", body: "same session" })).toMatchObject({
+			outcome: "injected",
+		});
+		await expect(
+			cancelAgentRegistration(
+				{ agentRegistry: registry, getSessionId: () => "session-a" },
+				"Main",
+				"ExternalB",
+				AGENT_KILL_LABEL,
+			),
+		).resolves.toMatchObject({ status: "not_found" });
+		expect(bDisposed).toBe(false);
+
 		release();
 		releaseChild();
+		releaseB();
 	});
 
 	it("fails closed when the scope root belongs to another session", async () => {
@@ -2581,6 +2750,36 @@ describe("agent-control plane", () => {
 		await expect(a.control.cancel({ agentId: "ExternalB" })).rejects.toThrow(/outside/);
 	});
 
+	it("rejects a pending wait when its scope root changes session", async () => {
+		const sessionKey = "session-wait";
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			sessionKey,
+			session: null,
+		});
+		AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "Remote",
+			kind: "sub",
+			parentId: "Parent",
+			sessionKey,
+			session: null,
+		});
+		const { control } = controlFor("Remote", "Parent", 1, sessionKey);
+		const pending = control.wait({ timeoutMs: 1_000 });
+		await Bun.sleep(5);
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			sessionKey: "session-other",
+			session: null,
+		});
+		await expect(pending).rejects.toThrow(/scope closed/);
+	});
+
 	it("enforces the advertised absolute depth cap", async () => {
 		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
 		AgentRegistry.global().register({
@@ -2603,12 +2802,20 @@ describe("agent-control plane", () => {
 	});
 
 	it("does not point an external kill at a nonexistent transcript", async () => {
-		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
+		const sessionKey = "session-kill";
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			sessionKey,
+			session: null,
+		});
 		AgentRegistry.global().register({
 			id: "Remote",
 			displayName: "Remote",
 			kind: "sub",
 			parentId: "Parent",
+			sessionKey,
 			session: null,
 		});
 		AgentRegistry.global().register({
@@ -2616,16 +2823,21 @@ describe("agent-control plane", () => {
 			displayName: "Child",
 			kind: "sub",
 			parentId: "Remote",
+			sessionKey,
 			session: null,
 		});
+		const childRef = AgentRegistry.global().get("Child");
+		if (!childRef) throw new Error("child must register");
 		const release = registerLiveExternalAgent({
 			agentId: "Child",
 			runtimeId: "fake",
+			sessionKey,
+			refGeneration: childRef.generation,
 			handle: {} as never,
 			deliver: async () => ({ outcome: "injected" }),
 			dispose: async () => {},
 		});
-		const { control } = controlFor("Remote", "Parent");
+		const { control } = controlFor("Remote", "Parent", 1, sessionKey);
 		const result = await control.cancel({ agentId: "Child" });
 		expect(result.status).toBe("cancelled");
 		expect(result.message).not.toContain("history://");
@@ -2673,13 +2885,54 @@ describe("agent-control plane", () => {
 	});
 });
 
+describe("external handle ownership cleanup", () => {
+	it("disposes only the closing owner session's handles", async () => {
+		const disposed: string[] = [];
+		const releaseA = registerLiveExternalAgent({
+			agentId: "OwnedA",
+			runtimeId: "fake",
+			ownerSessionKey: "owner-a",
+			handle: {} as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async () => {
+				disposed.push("A");
+			},
+		});
+		const releaseB = registerLiveExternalAgent({
+			agentId: "OwnedB",
+			runtimeId: "fake",
+			ownerSessionKey: "owner-b",
+			handle: {} as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async () => {
+				disposed.push("B");
+			},
+		});
+		await disposeLiveExternalAgentsForSession("owner-a");
+		expect(disposed).toEqual(["A"]);
+		expect(getLiveExternalAgent("OwnedA")).toBeUndefined();
+		expect(getLiveExternalAgent("OwnedB")).toBeDefined();
+		releaseA();
+		releaseB();
+	});
+});
+
 describe("OMP -> external delivery", () => {
 	it("routes write agent://<id> to a live external handle", async () => {
-		AgentRegistry.global().register({ id: "Remote", displayName: "Remote", kind: "sub", session: null });
+		const sessionKey = "session-delivery";
+		const remote = AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "Remote",
+			kind: "sub",
+			sessionKey,
+			session: null,
+		});
 		const delivered: Array<{ body: string; mode: string }> = [];
 		const release = registerLiveExternalAgent({
 			agentId: "Remote",
 			runtimeId: "fake",
+			sessionKey,
+			refGeneration: remote.generation,
 			handle: {} as never,
 			deliver: async (message, mode) => {
 				delivered.push({ body: message.body, mode });
@@ -2687,7 +2940,12 @@ describe("OMP -> external delivery", () => {
 			},
 			dispose: async () => {},
 		});
-		const receipt = await IrcBus.global().send({ from: "Main", to: "Remote", body: "status?" });
+		const receipt = await IrcBus.global().send({
+			from: "Main",
+			to: "Remote",
+			body: "status?",
+			callerSessionKey: sessionKey,
+		});
 		expect(receipt.outcome).toBe("injected");
 		expect(delivered).toEqual([{ body: "status?", mode: "aside" }]);
 		release();
@@ -2772,7 +3030,12 @@ describe("task tool external identity", () => {
 			});
 			for (let i = 0; i < 100 && !getLiveExternalAgent("Alpha-2"); i++) await Bun.sleep(1);
 			expect(getLiveExternalAgent("Alpha-2")).toBeDefined();
-			const receipt = await IrcBus.global().send({ from: "Main", to: "Alpha-2", body: "ping" });
+			const receipt = await IrcBus.global().send({
+				from: "Main",
+				to: "Alpha-2",
+				body: "ping",
+				callerSessionKey: "session-collision",
+			});
 			expect(receipt.outcome).toBe("injected");
 			await manager.getJob(jobId!)?.promise;
 			expect(getLiveExternalAgent("Alpha-2")).toBeDefined();
@@ -2782,6 +3045,75 @@ describe("task tool external identity", () => {
 			});
 			expect(AgentRegistry.global().get("Alpha-2")).toBeUndefined();
 		} finally {
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	});
+
+	it("publishes one id when an existing job owns the base name", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 3, onJobComplete: () => {} });
+		const dummyGate = Promise.withResolvers<void>();
+		manager.register(
+			"task",
+			"Alpha",
+			async () => {
+				await dummyGate.promise;
+				return "dummy";
+			},
+			{ id: "Alpha", agentId: "Alpha" },
+		);
+		const spawned: string[] = [];
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => {
+					spawned.push(request.agentId);
+				},
+				onDeliver: async () => ({ outcome: "injected" }),
+			}),
+			"ext",
+		);
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		const sess = Object.assign(session({ "async.enabled": true }, [EXTERNAL_AGENT]), {
+			asyncJobManager: manager,
+			agentRegistry: AgentRegistry.global(),
+			getSessionId: () => "session-job-collision",
+			getAgentId: () => "Main",
+		});
+		try {
+			const tool = await TaskTool.create(sess);
+			const result = await tool.execute(
+				"tc-external-job-collision",
+				{ agent: "remote", task: "do the work", name: "Alpha" },
+				new AbortController().signal,
+			);
+			expect(result.details?.async?.jobId).toBe("Alpha-2");
+			expect(result.details?.progress?.[0]?.id).toBe("Alpha-2");
+			const job = manager.getJob("Alpha-2");
+			if (!job) throw new Error("task job must register");
+			for (let i = 0; i < 100 && !getLiveExternalAgent("Alpha-2"); i++) await Bun.sleep(1);
+			expect(spawned).toEqual(["Alpha-2"]);
+			await job.promise;
+			expect(AgentRegistry.global().get("Alpha-2")).toMatchObject({ id: "Alpha-2", parentId: "Main" });
+			expect(
+				await IrcBus.global().send({
+					from: "Main",
+					to: "Alpha-2",
+					body: "ping",
+					callerSessionKey: "session-job-collision",
+				}),
+			).toMatchObject({ outcome: "injected" });
+			await expect(
+				cancelAgentRegistration(
+					{ agentRegistry: AgentRegistry.global(), getSessionId: () => "session-job-collision" },
+					"Main",
+					"Alpha-2",
+					AGENT_KILL_LABEL,
+				),
+			).resolves.toMatchObject({ status: "cancelled" });
+		} finally {
+			dummyGate.resolve();
 			await manager.dispose({ timeoutMs: 1_000 });
 		}
 	});

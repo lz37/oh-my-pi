@@ -21,6 +21,7 @@ import { spawnRootSessionId } from "../root-session";
 import type { EffectiveSubagentPolicy, StructuredSubagentRequest } from "../structured-subagent";
 import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from "../types";
 import { cfgTaskAgentIdleTtlMs } from "../settings";
+import { IrcBus } from "../../irc/bus";
 import { registerLiveExternalAgent } from "./live-handles";
 import { TaskRuntimeRegistry } from "./registry";
 import {
@@ -632,6 +633,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			runtimeId: policy.runtimeId,
 			parentAgentId,
 			sessionKey: ref?.sessionKey,
+			ownerSessionKey: parentSessionKey ?? sessionKey,
 			refGeneration: ref?.generation,
 			handle,
 			deliver: async (message, mode) => {
@@ -724,6 +726,30 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		progress.resolvedModelIdentity = turn.resolvedModelIdentity ?? `${policy.runtimeId}:${turn.resolvedModel}`;
 	}
 	const handleStatus = handle?.status;
+	const drainParkedMessages = async (): Promise<boolean> => {
+		if (!sessionKey || !handle?.deliverMessage) return false;
+		let drained = false;
+		const bus = IrcBus.global();
+		for (let n = 0; n < 100; n++) {
+			const message = bus.take(id, undefined, sessionKey);
+			if (!message) break;
+			try {
+				const delivery = await handle.deliverMessage(
+					{ from: message.from, body: message.body, replyTo: message.replyTo, progress: message.progress },
+					"followUp",
+				);
+				if (delivery.outcome === "rejected") break;
+				drained = true;
+			} catch (error) {
+				logger.debug("External runtime parked-message delivery failed", {
+					agentId: id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				break;
+			}
+		}
+		return drained;
+	};
 	const keepLive =
 		keepAlive &&
 		!aborted &&
@@ -743,6 +769,9 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			if (ref) AgentRegistry.global().setStatus(id, "idle", ref);
 			scheduleIdleTtl();
 		}
+		// A `write agent://<id>` that arrived before the handle was registered
+		// was parked; hand those same-session messages to the live runtime now.
+		if (await drainParkedMessages()) markBusy();
 	} else {
 		// A completed result earned while the parent cancelled is preserved, but
 		// a dead lifetime must never leave a retained live handle behind.

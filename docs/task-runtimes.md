@@ -245,7 +245,11 @@ External runtimes reject unless explicitly supported:
 - **OMP → external:** `write agent://<id>` reaches a live handle through
   `deliverMessage`; `write proc://<id>/kill` and `agent_cancel` dispose it.
   Handles default to keep-alive (`keepAlive !== false`) with the session idle
-  TTL; `deliverMessage` mode is `followUp` when idle, else `aside`.
+  TTL; `deliverMessage` mode is `followUp` when idle, else `aside`. Direct
+  delivery and kill require the caller's top-level session to own the handle;
+  cross-session or caller-less delivery fails closed. The adaptor owns
+  terminal follow-up result/artifact refresh and must wait for or kill the
+  entire remote process group before reporting termination.
 - **External → OMP:** `host.agents` provides the scoped semantic operations
   above. Every call is authorized at invocation; scope is the task tree rooted
   at the OMP agent that spawned the external runtime, and every ref in that
@@ -307,7 +311,11 @@ system prompts, skills, rules, history, context files, or tool schemas.
   at policy resolution rather than only at the gateway check.
 - `wait` reads only the caller's own mailbox and filters senders by the live
   task-tree and top-level session scope; a remote agent cannot consume a
-  sibling's, parent's, or another session's mail.
+  sibling's, parent's, or another session's mail. A parked wait rejects when
+  its scope root or caller ref leaves the owning session.
+- Direct external follow-up and external kill require the caller's session to
+  own the live handle. Cross-session external routing is unsupported and fails
+  closed rather than falling back to a registry-wide address.
 - Session-bound control object: the grant is created per live external handle,
   not a reusable bearer token across sessions.
 - Incoming event payloads are bounded by core; adaptors must bound their own
