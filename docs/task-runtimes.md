@@ -67,8 +67,21 @@ agent-control plane** in both directions:
 | `status` | external → OMP | Status/running/activity for a scoped agent |
 | `runTurn`, `deliverMessage`, `cancel`, `status`, progress/usage | OMP → external | Handle contract below |
 
+The control-plane `maxDepth` is an absolute task-depth cap
+(`AGENT_CONTROL_MAX_DEPTH = 4`): a spawn from an external agent at that depth is
+refused, matching the depth the nested dispatch actually uses.
+
 Permissions UI and approval policy are deferred. Defaults fail closed: when no
 policy is bound, an operation that cannot be authorized is rejected.
+
+### Registration ownership
+
+Task runtimes are session-owned: each loaded extension runtime keeps its own
+registry, exposed on the session's `ToolSession`. Runtimes registered in one
+session are invisible to another, suspending or unloading an extension removes
+its runtimes from the selectable set, and session teardown disposes them. A
+runtime id already registered by a different owner cannot be replaced; the
+second registration fails instead of silently routing work.
 
 ## Extension API
 
@@ -146,9 +159,13 @@ task:
     remote-worker: { runtime: my-runner, model: vendor/model-b }
 ```
 
-A project layer that defines `task.runtimes` is rejected (untrusted checkout
-must not introduce executable runtimes). Agent frontmatter may reference a
-profile but never declare a command/args inline.
+Executable runtime selection is operator-scoped. `task.runtimes` is
+user-scoped: selecting a profile whose setting came from a project layer fails
+preflight, and a project-scoped `task.agentRuntimeOverrides` or project agent
+`runtime:` frontmatter cannot select an external runtime (an untrusted
+checkout must not introduce executable runtimes). User-level
+overrides and user agent frontmatter remain accepted. Agent frontmatter may
+reference a profile but never declare a command/args inline.
 
 ### Model selection
 

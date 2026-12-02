@@ -9,6 +9,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { TaskRuntimeRegistry } from "../task/runtime/registry";
 import { EditTool } from "../edit";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -316,6 +317,8 @@ export interface ToolSession {
 	restrictToolNames?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** Session-owned task runtimes registered by this session's extensions. */
+	taskRuntimeRegistry?: TaskRuntimeRegistry;
 	/** This session's own agent name (frontmatter name), used to extend the spawned-agent ancestry. */
 	agentName?: string;
 	/**

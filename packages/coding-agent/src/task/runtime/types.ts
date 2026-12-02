@@ -172,6 +172,7 @@ export interface TaskRuntimeAgentControlGrant {
 		/** OMP agent whose task tree this control plane may observe. */
 		readonly rootAgentId: string;
 		readonly visibility: "task-tree";
+		/** Absolute task-depth cap: a spawn from an agent at this depth is refused. */
 		readonly maxDepth: number;
 	};
 }

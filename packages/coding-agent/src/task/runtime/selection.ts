@@ -121,7 +121,7 @@ export function resolveTaskRuntimeSelection(
 	}
 
 	const { runtime, profile } = resolveRuntimeName(configuredName, profiles, registry);
-	return {
+	const selection = {
 		runtime,
 		runtimeId: runtime.id,
 		profile,
@@ -129,6 +129,23 @@ export function resolveTaskRuntimeSelection(
 		capabilities: runtime.capabilities,
 		...(overrideModel ? { overrideModel } : {}),
 	};
+	if (!selection.external) return selection;
+	// Executable runtime selection is operator configuration. A project layer
+	// must not route an agent (through overrides or its own frontmatter) to an
+	// external runtime with tools OMP cannot restrict.
+	if (override !== undefined && settings.getProvenance(cfgTaskAgentRuntimeOverrides) === "project") {
+		throw new TaskRuntimeError(
+			"preflight",
+			`task.agentRuntimeOverrides is project-scoped and cannot select external runtime "${selection.runtimeId}" for agent "${agent.name}"; configure runtimes in user config.`,
+		);
+	}
+	if (overrideName === undefined && agent.source === "project" && normalizeName(agent.runtime)) {
+		throw new TaskRuntimeError(
+			"preflight",
+			`Project agent "${agent.name}" cannot declare external runtime "${selection.runtimeId}" in its frontmatter; configure the runtime in user config or select a native agent.`,
+		);
+	}
+	return selection;
 }
 
 /**

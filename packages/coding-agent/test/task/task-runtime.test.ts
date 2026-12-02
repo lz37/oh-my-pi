@@ -15,6 +15,7 @@ import {
 	registerLiveExternalAgent,
 	resetLiveExternalAgentsForTests,
 } from "@oh-my-pi/pi-coding-agent/task/runtime/live-handles";
+import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { TaskRuntimeRegistry } from "@oh-my-pi/pi-coding-agent/task/runtime/registry";
 import { resolveTaskRuntimeSelection } from "@oh-my-pi/pi-coding-agent/task/runtime/selection";
 import * as selectionModule from "@oh-my-pi/pi-coding-agent/task/runtime/selection";
@@ -181,7 +182,8 @@ describe("task runtime registry", () => {
 			new EventBus(),
 			runtime,
 		);
-		expect(TaskRuntimeRegistry.global().get("plugin-runtime")?.kind).toBe("external");
+		expect(runtime.taskRuntimeRegistry.get("plugin-runtime")?.kind).toBe("external");
+		expect(TaskRuntimeRegistry.global().get("plugin-runtime")).toBeUndefined();
 		await expect(
 			loadExtensionFromFactory(
 				(pi: ExtensionAPI) => {
@@ -193,8 +195,98 @@ describe("task runtime registry", () => {
 				runtime,
 			),
 		).rejects.toThrow(/factory failed/);
-		expect(TaskRuntimeRegistry.global().get("rolled-back")).toBeUndefined();
-		expect(TaskRuntimeRegistry.global().get("plugin-runtime")?.kind).toBe("external");
+		expect(runtime.taskRuntimeRegistry.get("rolled-back")).toBeUndefined();
+		expect(runtime.taskRuntimeRegistry.get("plugin-runtime")?.kind).toBe("external");
+	});
+
+	it("isolates extension runtimes per session and rejects a second owner", async () => {
+		const sessionA = new ExtensionRuntime();
+		const sessionB = new ExtensionRuntime();
+		await loadExtensionFromFactory(
+			(pi: ExtensionAPI) => pi.registerTaskRuntime(fakeRuntime({ id: "owned-a" })),
+			"/tmp",
+			new EventBus(),
+			sessionA,
+			"extension-a",
+		);
+		await loadExtensionFromFactory(
+			(pi: ExtensionAPI) => pi.registerTaskRuntime(fakeRuntime({ id: "owned-b" })),
+			"/tmp",
+			new EventBus(),
+			sessionB,
+			"extension-b",
+		);
+		expect(sessionA.taskRuntimeRegistry.get("owned-a")?.kind).toBe("external");
+		expect(sessionA.taskRuntimeRegistry.get("owned-b")).toBeUndefined();
+		expect(sessionB.taskRuntimeRegistry.get("owned-b")?.kind).toBe("external");
+		expect(sessionB.taskRuntimeRegistry.get("owned-a")).toBeUndefined();
+
+		const ownedAgent: AgentDefinition = { ...NATIVE_AGENT, name: "owned-agent", runtime: "owned-a" };
+		const policySessionA = session({}, [ownedAgent]);
+		policySessionA.taskRuntimeRegistry = sessionA.taskRuntimeRegistry;
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: policySessionA, agent: "owned-agent" })),
+		).resolves.toMatchObject({ external: true });
+		const policySessionB = session({}, [ownedAgent]);
+		policySessionB.taskRuntimeRegistry = sessionB.taskRuntimeRegistry;
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: policySessionB, agent: "owned-agent" })),
+		).rejects.toThrow(/Unknown task runtime "owned-a"/);
+		await expect(
+			loadExtensionFromFactory(
+				(pi: ExtensionAPI) => pi.registerTaskRuntime(fakeRuntime({ id: "owned-a" })),
+				"/tmp",
+				new EventBus(),
+				sessionA,
+				"extension-c",
+			),
+		).rejects.toThrow(/already registered/);
+		expect(sessionA.taskRuntimeRegistry.get("owned-a")?.label).toBe("Fake owned-a");
+	});
+
+	it("unregisters, re-registers on late load, and disposes session runtimes", async () => {
+		const runtime = new ExtensionRuntime();
+		const disposed: string[] = [];
+		let api: ExtensionAPI | undefined;
+		await loadExtensionFromFactory(
+			pi => {
+				api = pi;
+				pi.registerTaskRuntime(
+					fakeRuntime({
+						id: "unload-me",
+						onDispose: () => disposed.push("unload-me"),
+					}),
+				);
+			},
+			"/tmp",
+			new EventBus(),
+			runtime,
+			"extension-unload",
+		);
+		expect(runtime.taskRuntimeRegistry.get("unload-me")).toBeDefined();
+		api?.unregisterTaskRuntime("unload-me");
+		expect(runtime.taskRuntimeRegistry.get("unload-me")).toBeUndefined();
+		const lateRuntime = {
+			...fakeRuntime({ id: "late-runtime" }),
+			dispose: async () => {
+				disposed.push("late-runtime");
+			},
+		};
+		await loadExtensionFromFactory(
+			(pi: ExtensionAPI) => pi.registerTaskRuntime(lateRuntime),
+			"/tmp",
+			new EventBus(),
+			runtime,
+			"extension-late",
+		);
+		expect(runtime.taskRuntimeRegistry.get("late-runtime")).toBeDefined();
+		runtime.syncTaskRuntimes(new Set(["extension-late"]));
+		expect(runtime.taskRuntimeRegistry.get("unload-me")).toBeUndefined();
+		expect(runtime.taskRuntimeRegistry.get("late-runtime")).toBeDefined();
+		runtime.disposeTaskRuntimes();
+		expect(runtime.taskRuntimeRegistry.get("late-runtime")).toBeUndefined();
+		expect(runtime.taskRuntimeRegistry.get("omp")?.kind).toBe("native");
+		expect(disposed).toEqual(["late-runtime"]);
 	});
 
 	it("rejects external runtimes that would pretend to be native", () => {
@@ -283,6 +375,42 @@ describe("external runtime policy", () => {
 		).resolves.toMatchObject({ external: false });
 	});
 
+	it("rejects project-level executable runtime selection", async () => {
+		TaskRuntimeRegistry.global().register(fakeRuntime({ id: "fake" }), "ext");
+		await expect(
+			resolveEffectiveSubagentPolicy(
+				request({
+					session: session({}, [{ ...EXTERNAL_AGENT, source: "project" }]),
+					agent: "remote",
+				}),
+			),
+		).rejects.toThrow(/Project agent .* cannot declare external runtime/);
+
+		const settings = Settings.isolated({ "task.agentRuntimeOverrides": { remote: "fake" } });
+		vi.spyOn(settings, "getProvenance").mockReturnValue("project");
+		const projectSession = session();
+		projectSession.settings = settings;
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: projectSession, agent: "remote" })),
+		).rejects.toThrow(/project-scoped and cannot select external runtime/);
+
+		const userPolicy = await resolveEffectiveSubagentPolicy(
+			request({
+				session: session({ "task.agentRuntimeOverrides": { remote: "fake" } }),
+				agent: "remote",
+			}),
+		);
+		expect(userPolicy.external).toBe(true);
+
+		const profileSettings = Settings.isolated({ "task.runtimes": { "fake-profile": { type: "fake" } } });
+		vi.spyOn(profileSettings, "getProvenance").mockReturnValue("project");
+		const profileSession = session({}, [{ ...NATIVE_AGENT, name: "profile-agent", runtime: "fake-profile" }]);
+		profileSession.settings = profileSettings;
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: profileSession, agent: "profile-agent" })),
+		).rejects.toThrow(/task\.runtimes must be defined in user config/);
+	});
+
 	it("rejects an agent already in the carried ancestry", async () => {
 		await expect(
 			resolveEffectiveSubagentPolicy(
@@ -337,6 +465,42 @@ describe("external runtime driver", () => {
 		expect(result.outputPath).toBe(path.join(artifactsDir, "Remote.md"));
 		expect(await Bun.file(result.outputPath!).text()).toBe("Final answer.");
 		expect(progress.some(update => update.currentTool === "read")).toBe(true);
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("renders the external prompt from the template", async () => {
+		let seen: string | undefined;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => {
+					seen = request.prompt;
+				},
+			}),
+			"ext",
+		);
+		const policy = await resolveEffectiveSubagentPolicy(request({ context: "Shared context." }));
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-prompt-"));
+		await runExternalSubagent({
+			request: request({ context: "Shared context." }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		expect(seen).toBe("Context:\nShared context.\n\nTask:\nDo the external work.");
 		await fs.rm(artifactsDir, { recursive: true, force: true });
 	});
 
@@ -467,6 +631,7 @@ describe("external runtime driver", () => {
 			session: session(),
 			selfId: "Remote",
 			parentAgentId: "Main",
+			selfDepth: 1,
 			runtimeId: "fake",
 			signal: lifetime.signal,
 			spawnNativeAgent: async spawn => ({ id: "Child", agent: spawn.agent }),
@@ -1402,12 +1567,13 @@ describe("remote native dispatch", () => {
 });
 
 describe("agent-control plane", () => {
-	function controlFor(selfId: string, parentAgentId: string) {
+	function controlFor(selfId: string, parentAgentId: string, selfDepth = 1) {
 		const spawns: string[] = [];
 		const control = createExternalAgentControl({
-			session: session(),
+			session: Object.assign(session(), { agentRegistry: AgentRegistry.global() }),
 			selfId,
 			parentAgentId,
+			selfDepth,
 			runtimeId: "fake",
 			signal: new AbortController().signal,
 			spawnNativeAgent: async (request: { agent: string; task: string }) => {
@@ -1523,6 +1689,57 @@ describe("agent-control plane", () => {
 		});
 	});
 
+	it("enforces the advertised absolute depth cap", async () => {
+		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
+		AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "Remote",
+			kind: "sub",
+			parentId: "Parent",
+			session: null,
+		});
+		const deep = controlFor("Remote", "Parent", 4);
+		await expect(deep.control.task({ agent: "worker", task: "too deep" })).rejects.toThrow(
+			/depth limit reached \(4, absolute\)/,
+		);
+		expect(deep.spawns).toHaveLength(0);
+		const shallow = controlFor("Remote", "Parent", 3);
+		await expect(shallow.control.task({ agent: "worker", task: "allowed" })).resolves.toMatchObject({
+			status: "spawned",
+		});
+		expect(shallow.spawns).toEqual(["worker"]);
+	});
+
+	it("does not point an external kill at a nonexistent transcript", async () => {
+		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
+		AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "Remote",
+			kind: "sub",
+			parentId: "Parent",
+			session: null,
+		});
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "Child",
+			kind: "sub",
+			parentId: "Remote",
+			session: null,
+		});
+		const release = registerLiveExternalAgent({
+			agentId: "Child",
+			runtimeId: "fake",
+			handle: {} as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async () => {},
+		});
+		const { control } = controlFor("Remote", "Parent");
+		const result = await control.cancel({ agentId: "Child" });
+		expect(result.status).toBe("cancelled");
+		expect(result.message).not.toContain("history://");
+		release();
+	});
+
 	it("evaluates the sender scope live at delivery", async () => {
 		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
 		AgentRegistry.global().register({
@@ -1582,5 +1799,33 @@ describe("OMP -> external delivery", () => {
 		expect(receipt.outcome).toBe("injected");
 		expect(delivered).toEqual([{ body: "status?", mode: "aside" }]);
 		release();
+	});
+});
+
+describe("task description runtime badge", () => {
+	it("derives the external badge from the resolved selection", async () => {
+		TaskRuntimeRegistry.global().register(fakeRuntime({ id: "fake" }), "ext");
+		const agents: AgentDefinition[] = [
+			{ ...NATIVE_AGENT, name: "direct", runtime: "fake" },
+			{ ...NATIVE_AGENT, name: "native-profile", runtime: "native-profile" },
+			{ ...NATIVE_AGENT, name: "overridden" },
+		];
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents, projectAgentsDir: null });
+		const settings = Settings.isolated({
+			"task.runtimes": { "native-profile": { type: "omp" } },
+			"task.agentRuntimeOverrides": { overridden: "fake" },
+		});
+		const tool = await TaskTool.create({
+			cwd: "/tmp/omp-task-runtime-badge",
+			hasUI: false,
+			settings,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getSessionAgents: () => [],
+		} as unknown as ToolSession);
+		const description = tool.description;
+		expect(description).toContain("`direct` (external runtime: fake;");
+		expect(description).not.toContain("`native-profile` (external runtime:");
+		expect(description).toContain("`overridden` (external runtime: fake;");
 	});
 });

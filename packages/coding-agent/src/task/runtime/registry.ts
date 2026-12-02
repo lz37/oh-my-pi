@@ -1,12 +1,13 @@
 /**
- * Process-wide task-runtime registry.
+ * Task-runtime registry.
  *
  * Core owns `"omp"`; extensions register `"external"` runtimes through
- * `pi.registerTaskRuntime`. Registrations are process-wide because a task
- * spawn may originate from any session; `unregisterTaskRuntime` removes the
- * extension's entry when its factory fails to load or the extension unloads.
+ * `pi.registerTaskRuntime`. Each extension runtime owns one registry, exposed
+ * on its session's `ToolSession`, so runtimes are visible only to the session
+ * whose extensions registered them. Registrations never replace another
+ * owner's id: the second registration fails instead of silently routing work
+ * to a different executable.
  */
-import { logger } from "@oh-my-pi/pi-utils";
 import {
 	NATIVE_TASK_RUNTIME_CAPABILITIES,
 	OMP_TASK_RUNTIME_ID,
@@ -164,11 +165,10 @@ export class TaskRuntimeRegistry {
 		if (runtime.kind === "external") assertExternalThinness(runtime.id, runtime.capabilities);
 		const existing = this.#runtimes.get(runtime.id);
 		if (existing && existing.owner !== owner) {
-			logger.warn("Task runtime registration replaced another owner's runtime", {
-				id: runtime.id,
-				previousOwner: existing.owner,
-				nextOwner: owner,
-			});
+			throw new TaskRuntimeError(
+				"unsupported",
+				`Runtime id "${runtime.id}" is already registered by ${existing.owner}; a different owner cannot replace it.`,
+			);
 		}
 		this.#runtimes.set(runtime.id, { runtime, owner });
 	}
@@ -179,6 +179,17 @@ export class TaskRuntimeRegistry {
 		if (!existing || existing.owner === CORE_OWNER || existing.owner !== owner) return false;
 		this.#runtimes.delete(id);
 		return true;
+	}
+
+	/** Remove every extension registration, keeping core runtimes; returns them for disposal. */
+	clearExtensions(): readonly TaskRuntime[] {
+		const removed: TaskRuntime[] = [];
+		for (const [id, entry] of this.#runtimes) {
+			if (entry.owner === CORE_OWNER) continue;
+			removed.push(entry.runtime);
+			this.#runtimes.delete(id);
+		}
+		return removed;
 	}
 
 	get(id: string): TaskRuntime | undefined {

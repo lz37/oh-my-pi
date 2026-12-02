@@ -9,12 +9,13 @@
  */
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, MAIN_AGENT_ID, type AgentRef } from "../../registry/agent-registry";
 import { writeArtifact } from "../../session/artifacts";
 import { buildOutputValidator, summarizeValidationFailure } from "../../tools/output-schema-validator";
 import { truncateTail } from "../../tools/streaming-output";
 import type { AgentProgress, SingleResult, StructuredSubagentOutput } from "../task-details";
+import externalTaskPromptTemplate from "../../prompts/tools/external-task-prompt.md" with { type: "text" };
 import { oneLineLabel } from "../task-details";
 import type { EffectiveSubagentPolicy, StructuredSubagentRequest } from "../structured-subagent";
 import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from "../types";
@@ -65,9 +66,8 @@ export interface ExternalRuntimeRunOptions {
 const ABORTED = Symbol("aborted");
 
 /** Bun may type a timer as a number; the Node Timeout's `unref` keeps a pending TTL off the event loop. */
-function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
-	const handle = timer as unknown as { unref?: () => void };
-	handle.unref?.();
+function unrefTimer(timer: NodeJS.Timeout): void {
+	timer.unref();
 }
 
 /**
@@ -76,7 +76,7 @@ function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
  */
 function abortRace(signal: AbortSignal, graceMs: number): { promise: Promise<typeof ABORTED>; dispose: () => void } {
 	const { promise, resolve } = Promise.withResolvers<typeof ABORTED>();
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	let timer: NodeJS.Timeout | undefined;
 	const onAbort = () => {
 		if (graceMs <= 0) {
 			resolve(ABORTED);
@@ -124,7 +124,7 @@ function externalPrompt(request: StructuredSubagentRequest): string {
 	const task =
 		request.steps?.length === 1 ? request.steps[0].trim() : request.assignment.trim().replace(/\r\n?/g, "\n");
 	const context = request.context?.trim();
-	return context ? `Context:\n${context}\n\nTask:\n${task}` : task;
+	return prompt.render(externalTaskPromptTemplate, { task, context }).trimEnd();
 }
 
 /** Fail-closed gate for features core cannot honestly support on an external runtime. */
@@ -238,7 +238,8 @@ function postHocStructuredOutput(
  */
 export async function runExternalSubagent(options: ExternalRuntimeRunOptions): Promise<SingleResult> {
 	const { request, policy, id, artifactsDir } = options;
-	const runtime = TaskRuntimeRegistry.global().require(policy.runtimeId);
+	const registry = request.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global();
+	const runtime = registry.require(policy.runtimeId);
 	const startedAt = Date.now();
 	const prompt = externalPrompt(request);
 	const assignment = request.assignment.trim();
@@ -279,7 +280,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const cancelGraceMs = options.cancelGraceMs ?? EXTERNAL_CANCEL_GRACE_MS;
 
 	const keepAlive = request.keepAlive !== false;
-	let idleTimer: ReturnType<typeof setTimeout> | undefined;
+	let idleTimer: NodeJS.Timeout | undefined;
 	let turnSettled = false;
 	/** Bumped by every runtime status edge so a delivery receipt cannot overwrite a newer one. */
 	let statusVersion = 0;

@@ -25,7 +25,7 @@ import {
 	TaskRuntimeError,
 } from "./types";
 
-/** Absolute cap on control-plane spawn depth below the external agent. */
+/** Absolute task-depth cap: an external agent at this depth cannot spawn, and its grant advertises the same cap. */
 export const AGENT_CONTROL_MAX_DEPTH = 4;
 /** Default `wait` timeout when the adaptor omits one. */
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
@@ -36,6 +36,8 @@ export interface ExternalAgentControlServices {
 	readonly selfId: string;
 	/** OMP agent that spawned this external runtime; the scope root. */
 	readonly parentAgentId: string;
+	/** Absolute task depth of this external agent (its spawner's depth + 1). */
+	readonly selfDepth: number;
 	readonly runtimeId: string;
 	readonly signal: AbortSignal;
 	/**
@@ -85,7 +87,7 @@ function scopeTree(rootId: string, selfId: string): ScopeTree {
  * agent leaves scope immediately.
  */
 export function createExternalAgentControl(services: ExternalAgentControlServices): TaskRuntimeAgentControl {
-	const { session, selfId, parentAgentId, signal } = services;
+	const { session, selfId, parentAgentId, selfDepth, signal } = services;
 
 	const assertLive = (): void => {
 		if (signal.aborted) {
@@ -168,10 +170,10 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			const task = request.task?.trim();
 			if (!agent) throw new TaskRuntimeError("preflight", "agent_task requires a non-empty agent name.");
 			if (!task) throw new TaskRuntimeError("preflight", "agent_task requires a non-empty task.");
-			if (tree().depthOf(selfId) >= AGENT_CONTROL_MAX_DEPTH) {
+			if (selfDepth >= AGENT_CONTROL_MAX_DEPTH) {
 				throw new TaskRuntimeError(
 					"preflight",
-					`agent_task depth limit reached (${AGENT_CONTROL_MAX_DEPTH}); refusing to extend the external task tree.`,
+					`agent_task depth limit reached (${AGENT_CONTROL_MAX_DEPTH}, absolute); refusing to extend the external task tree below depth ${selfDepth}.`,
 				);
 			}
 			const spawned = await raceLive(services.spawnNativeAgent({ ...request, agent, task }));

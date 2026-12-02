@@ -131,6 +131,8 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
 	taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }> = [];
+	/** Session-owned runtime view: other sessions' extensions are not visible here. */
+	readonly taskRuntimeRegistry = new TaskRuntimeRegistry();
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -142,16 +144,48 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 
 	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void {
-		TaskRuntimeRegistry.global().register(runtime, sourceId);
+		this.taskRuntimeRegistry.register(runtime, sourceId);
 		this.taskRuntimeRegistrations.push({ runtime, sourceId });
 	}
 
 	unregisterTaskRuntime(id: string, sourceId: string): void {
-		TaskRuntimeRegistry.global().unregister(id, sourceId);
+		this.taskRuntimeRegistry.unregister(id, sourceId);
 		const remaining = this.taskRuntimeRegistrations.filter(
 			registration => registration.runtime.id !== id || registration.sourceId !== sourceId,
 		);
 		this.taskRuntimeRegistrations.splice(0, this.taskRuntimeRegistrations.length, ...remaining);
+	}
+
+	/** Rebuild the selectable set from the loaded extensions that are not suspended. */
+	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
+		this.taskRuntimeRegistry.clearExtensions();
+		for (const { runtime, sourceId } of this.taskRuntimeRegistrations) {
+			if (activeSources.has(sourceId)) this.taskRuntimeRegistry.register(runtime, sourceId);
+		}
+	}
+
+	/** Session teardown: drop every extension runtime and release each once. */
+	disposeTaskRuntimes(): void {
+		const runtimes = new Set(this.taskRuntimeRegistry.clearExtensions());
+		this.taskRuntimeRegistrations.length = 0;
+		for (const runtime of runtimes) {
+			try {
+				const disposal = runtime.dispose?.();
+				if (disposal) {
+					void disposal.catch(error =>
+						logger.debug("Task runtime dispose failed", {
+							id: runtime.id,
+							error: error instanceof Error ? error.message : String(error),
+						}),
+					);
+				}
+			} catch (error) {
+				logger.debug("Task runtime dispose failed", {
+					id: runtime.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	getShortcutConflict(): ShortcutConflict | undefined {
@@ -236,6 +270,18 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		sourceId: string;
 	}> = [];
 	readonly taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }> = [];
+
+	get taskRuntimeRegistry() {
+		return this.runtime.taskRuntimeRegistry;
+	}
+
+	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
+		this.runtime.syncTaskRuntimes(activeSources);
+	}
+
+	disposeTaskRuntimes(): void {
+		this.runtime.disposeTaskRuntimes();
+	}
 
 	get pi() {
 		return getCodingAgentApi();
@@ -543,7 +589,7 @@ async function runExtensionFactory(
 	runtime: IExtensionRuntime,
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
-	const taskRuntimeCheckpoint = [...runtime.taskRuntimeRegistrations];
+	const taskRuntimeCheckpoint = [...(runtime.taskRuntimeRegistrations ?? [])];
 
 	try {
 		await factory(api);
@@ -555,13 +601,16 @@ async function runExtensionFactory(
 		);
 		// A failed factory must not leave half its runtimes selectable, and a
 		// replaced earlier registration must come back.
-		for (const added of runtime.taskRuntimeRegistrations.slice(taskRuntimeCheckpoint.length)) {
-			runtime.unregisterTaskRuntime(added.runtime.id, added.sourceId);
+		const taskRuntimeRegistrations = runtime.taskRuntimeRegistrations;
+		if (taskRuntimeRegistrations) {
+			for (const added of taskRuntimeRegistrations.slice(taskRuntimeCheckpoint.length)) {
+				runtime.unregisterTaskRuntime(added.runtime.id, added.sourceId);
+			}
+			for (const kept of taskRuntimeCheckpoint) {
+				runtime.registerTaskRuntime(kept.runtime, kept.sourceId);
+			}
+			taskRuntimeRegistrations.splice(0, taskRuntimeRegistrations.length, ...taskRuntimeCheckpoint);
 		}
-		for (const kept of taskRuntimeCheckpoint) {
-			runtime.registerTaskRuntime(kept.runtime, kept.sourceId);
-		}
-		runtime.taskRuntimeRegistrations.splice(0, runtime.taskRuntimeRegistrations.length, ...taskRuntimeCheckpoint);
 		throw error;
 	}
 }

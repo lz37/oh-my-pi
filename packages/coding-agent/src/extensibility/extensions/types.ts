@@ -100,6 +100,7 @@ import type { BashResult } from "../../exec/bash-executor";
 import type { LiveTranscript } from "../../live/controller";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type * as PiCodingAgent from "../../index";
+import type { TaskRuntimeRegistry } from "../../task/runtime/registry";
 import type { TaskRuntime } from "../../task/runtime/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
@@ -2591,10 +2592,16 @@ export interface ExtensionRuntimeState {
 	unregisterProvider(name: string, sourceId: string): void;
 	/** Task-runtime registrations made during extension loading, for failure rollback. */
 	taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }>;
-	/** Register an external task runtime into the process-wide registry. */
+	/** This session's runtime view; other sessions' extensions are not visible here. */
+	readonly taskRuntimeRegistry: TaskRuntimeRegistry;
+	/** Register an external task runtime for this session. */
 	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void;
 	/** Remove a task-runtime registration owned by `sourceId`. */
 	unregisterTaskRuntime(id: string, sourceId: string): void;
+	/** Rebuild the selectable set from the extensions that are not suspended. */
+	syncTaskRuntimes(activeSources: ReadonlySet<string>): void;
+	/** Session teardown: drop and dispose every extension runtime. */
+	disposeTaskRuntimes(): void;
 	/** What holds `shortcut` for the extension at `extensionPath`; answered by the runner once it exists. */
 	getShortcutConflict(shortcut: KeyId, extensionPath: string): ShortcutConflict | undefined;
 }

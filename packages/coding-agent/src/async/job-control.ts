@@ -666,7 +666,7 @@ export async function cancelAgentRegistration(
 		return {
 			id,
 			status: "cancelled",
-			message: `Killed external agent ${id}; its transcript stays at history://${id}.`,
+			message: `Killed external agent ${id}.`,
 		};
 	}
 	const lifecycle = session.agentLifecycle?.();

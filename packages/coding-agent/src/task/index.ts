@@ -27,6 +27,8 @@ import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
+import { TaskRuntimeRegistry } from "./runtime/registry";
+import { resolveTaskRuntimeSelection } from "./runtime/selection";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
 import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination-advisory.md" with { type: "text" };
@@ -143,6 +145,8 @@ export {
 interface TaskDescriptionOptions {
 	agents: AgentDefinition[];
 	sessionAgents: readonly AgentDefinition[];
+	settings: Settings;
+	runtimeRegistry: TaskRuntimeRegistry;
 	isolationEnabled: boolean;
 	applyIsolatedChanges: boolean;
 	disabledAgents: string[];
@@ -172,21 +176,33 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
-	const renderedAgents = filteredAgents.map(agent => ({
-		name: agent.name,
-		description: agent.description,
-		readOnly: isReadOnlyAgent(agent),
-		// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
-		// `yield` is internal plumbing, never a capability the spawner routes on.
-		tools: agent.tools?.filter(tool => tool !== "yield"),
-		blocking: agent.blocking === true,
-		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
-		structured: !options.structured && agent.structured === true,
-		// External runtimes own their prompt/tools/model; the caller must not
-		// assume OMP read-only badges, tool allowlists, or structured `yield`.
-		external: agent.runtime !== undefined && agent.runtime.trim() !== "" && agent.runtime.trim() !== "omp",
-		runtime: agent.runtime,
-	}));
+	const renderedAgents = filteredAgents.map(agent => {
+		let external = false;
+		let runtime = agent.runtime;
+		try {
+			const selection = resolveTaskRuntimeSelection(options.settings, agent, options.runtimeRegistry);
+			external = selection.external;
+			runtime = selection.external ? (selection.profile?.id ?? selection.runtimeId) : undefined;
+		} catch {
+			// A broken runtime selection is reported by preflight when spawned; do
+			// not crash the tool description or badge it as external.
+		}
+		return {
+			name: agent.name,
+			description: agent.description,
+			readOnly: isReadOnlyAgent(agent),
+			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
+			// `yield` is internal plumbing, never a capability the spawner routes on.
+			tools: agent.tools?.filter(tool => tool !== "yield"),
+			blocking: agent.blocking === true,
+			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
+			structured: !options.structured && agent.structured === true,
+			// Resolved exactly as dispatch would: an `omp` profile or override is
+			// native even when the frontmatter names a profile.
+			external,
+			runtime,
+		};
+	});
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
@@ -921,6 +937,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
+			settings: this.session.settings,
+			runtimeRegistry: this.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global(),
 		});
 	}
 	private constructor(

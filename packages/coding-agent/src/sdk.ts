@@ -3371,6 +3371,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// captured them, so subagents and forks still inherit them.
 		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
 		toolSession.preparedExtensions = extensionsResult.preparedExtensions;
+		toolSession.taskRuntimeRegistry = extensionsResult.runtime.taskRuntimeRegistry;
 		// Every extension source this session forwards, suspended ones included: the
 		// project-scope reconcile republishes the active subset into the forwarded lists.
 		const forwardableExtensionPaths = [...extensionPaths];
@@ -4069,6 +4070,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			createAnnotationsAPI,
 		);
+		// Task runtimes are session-owned executable configuration: rebuild the
+		// selectable set whenever an extension is suspended or resumed.
+		const syncTaskRuntimes = () =>
+			extensionsResult.runtime.syncTaskRuntimes?.(new Set(extensionRunner.getExtensionPaths()));
+		syncTaskRuntimes();
+		const unsubscribeTaskRuntimeSync = extensionRunner.onSuspensionChange(syncTaskRuntimes);
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
 		extensionRunner.setUserWaitTracker(trackUserWait);
@@ -5780,6 +5787,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// closed and a late call records nothing. Each advisor's store closes when
 		// dispose tears the advisor down.
 		session.addRetainedMemoryRelease(() => getEditStore(toolSession).close());
+		// Session teardown releases this session's task runtimes; another session's
+		// extensions were never in its registry. A preloaded runtime shared by a
+		// caller (CLI/ACP) keeps its registrations for the next session that reuses
+		// it; that owner is responsible for the final disposal.
+		session.addDisposer(unsubscribeTaskRuntimeSync);
+		if (!options.preloadedExtensions || restrictToolNames) {
+			session.addDisposer(() => extensionsResult.runtime.disposeTaskRuntimes?.());
+		}
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(

@@ -96,6 +96,7 @@ import {
 	perCallModelEnabled,
 } from "./settings";
 import { createExternalAgentControl } from "./runtime/agent-control";
+import { TaskRuntimeRegistry } from "./runtime/registry";
 import { assertExternalFeatureSupport, runExternalSubagent } from "./runtime/external-runner";
 import { allowExternalPlanMode, resolveTaskRuntimeModel, resolveTaskRuntimeSelection } from "./runtime/selection";
 import { type TaskRuntimeCapabilities, type TaskRuntimeProfile, TaskRuntimeError } from "./runtime/types";
@@ -619,7 +620,11 @@ export async function resolveEffectiveSubagentPolicy(
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
-	const selection = resolveTaskRuntimeSelection(request.session.settings, effectiveAgent);
+	const selection = resolveTaskRuntimeSelection(
+		request.session.settings,
+		effectiveAgent,
+		request.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global(),
+	);
 	const external = selection.external;
 	if (external && (request.externalOrigin === true || request.session.externalOrigin === true)) {
 		throw new StructuredSubagentError(
@@ -1189,6 +1194,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					session: request.session,
 					selfId: id,
 					parentAgentId: baseOptions.parentAgentId ?? MAIN_AGENT_ID,
+					selfDepth: externalDepth,
 					runtimeId: policy.runtimeId,
 					signal: lifetime.signal,
 					spawnNativeAgent: async spawn => {
@@ -1216,7 +1222,11 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 								`Unknown agent "${spawn.agent}"; agent_task may start only native OMP agents in this task tree.`,
 							);
 						}
-						const targetSelection = resolveTaskRuntimeSelection(request.session.settings, target);
+						const targetSelection = resolveTaskRuntimeSelection(
+							request.session.settings,
+							target,
+							request.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global(),
+						);
 						if (targetSelection.external) {
 							throw new TaskRuntimeError(
 								"unsupported",
