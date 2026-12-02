@@ -137,8 +137,8 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	#taskRuntimeOwnership: "session" | "caller" = "session";
 	/** Every session-owned runtime ever registered, including suspended/unloaded ones. */
 	readonly #sessionTaskRuntimes = new Set<TaskRuntime>();
-	/** Nested extension-factory transactions; replacement aborts fire only at the outermost commit. */
-	#taskRuntimeTransactionDepth = 0;
+	/** Nested extension-factory transactions; aborts and disposals fire only at the outermost commit. */
+	readonly #taskRuntimeTransactions: Array<{ readonly pendingDisposals: Set<TaskRuntime> }> = [];
 	/** Runtimes already disposed, so teardown and unload cannot double-dispose one. */
 	readonly #disposedTaskRuntimes = new Set<TaskRuntime>();
 
@@ -158,14 +158,15 @@ export class ExtensionRuntime implements IExtensionRuntime {
 
 	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void {
 		this.taskRuntimeRegistry.register(runtime, sourceId, {
-			deferPreviousAbort: this.#taskRuntimeTransactionDepth > 0,
+			deferPreviousAbort: this.#taskRuntimeTransactions.length > 0,
 		});
 		this.taskRuntimeRegistrations.push({ runtime, sourceId });
 		if (this.#taskRuntimeOwnership === "session") this.#sessionTaskRuntimes.add(runtime);
 	}
 
 	unregisterTaskRuntime(id: string, sourceId: string): void {
-		this.taskRuntimeRegistry.unregister(id, sourceId);
+		const transaction = this.#taskRuntimeTransactions.at(-1);
+		this.taskRuntimeRegistry.unregister(id, sourceId, { deferAbort: transaction !== undefined });
 		const removed = new Set<TaskRuntime>();
 		const remaining = this.taskRuntimeRegistrations.filter(registration => {
 			if (registration.runtime.id === id && registration.sourceId === sourceId) {
@@ -179,7 +180,9 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		// keeps it registered in {@link #sessionTaskRuntimes} for resume/teardown.
 		if (this.#taskRuntimeOwnership === "session") {
 			for (const runtime of removed) {
-				if (!remaining.some(registration => registration.runtime === runtime)) this.#disposeTaskRuntime(runtime);
+				if (remaining.some(registration => registration.runtime === runtime)) continue;
+				if (transaction) transaction.pendingDisposals.add(runtime);
+				else this.#disposeTaskRuntime(runtime);
 			}
 		}
 	}
@@ -190,20 +193,35 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 
 	beginTaskRuntimeTransaction(): void {
-		this.#taskRuntimeTransactionDepth += 1;
+		this.#taskRuntimeTransactions.push({ pendingDisposals: new Set() });
 	}
 
 	commitTaskRuntimeTransaction(): void {
-		if (this.#taskRuntimeTransactionDepth === 0) return;
-		this.#taskRuntimeTransactionDepth -= 1;
-		if (this.#taskRuntimeTransactionDepth === 0) this.taskRuntimeRegistry.commitPendingReplacementAborts();
+		const transaction = this.#taskRuntimeTransactions.pop();
+		if (!transaction) return;
+		const parent = this.#taskRuntimeTransactions.at(-1);
+		if (parent) {
+			for (const runtime of transaction.pendingDisposals) parent.pendingDisposals.add(runtime);
+			return;
+		}
+		this.taskRuntimeRegistry.commitPendingLifetimeAborts();
+		const current = new Set(this.taskRuntimeRegistry.list());
+		for (const runtime of transaction.pendingDisposals) {
+			if (!current.has(runtime)) this.#disposeTaskRuntime(runtime);
+		}
 	}
 
 	rollbackTaskRuntimeTransaction(checkpoint: TaskRuntimeCheckpoint): void {
-		const outermost = this.#taskRuntimeTransactionDepth <= 1;
-		if (this.#taskRuntimeTransactionDepth > 0) this.#taskRuntimeTransactionDepth -= 1;
+		const transaction = this.#taskRuntimeTransactions.pop();
+		const outermost = this.#taskRuntimeTransactions.length === 0;
 		this.taskRuntimeRegistry.restore(checkpoint);
-		if (outermost) this.taskRuntimeRegistry.abortPendingReplacementAborts();
+		if (outermost) this.taskRuntimeRegistry.abortPendingLifetimeAborts();
+		if (!transaction) return;
+		const checkpointRuntimes = new Set(checkpoint.entries.map(entry => entry.runtime));
+		const current = new Set(this.taskRuntimeRegistry.list());
+		for (const runtime of transaction.pendingDisposals) {
+			if (!checkpointRuntimes.has(runtime) && !current.has(runtime)) this.#disposeTaskRuntime(runtime);
+		}
 	}
 
 	/**
@@ -214,7 +232,14 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	 */
 	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
 		this.taskRuntimeRegistry.setActiveForOwners(owner => activeSources.has(owner));
-		for (const { runtime, sourceId } of this.taskRuntimeRegistrations) {
+		// Reconcile only the latest registration per (runtime id, owner). A
+		// successful same-id replacement leaves the superseded row in history for
+		// rollback, but replaying it here would abort the replacement it lost to.
+		const latest = new Map<string, { runtime: TaskRuntime; sourceId: string }>();
+		for (const registration of this.taskRuntimeRegistrations) {
+			latest.set(`${registration.sourceId}\0${registration.runtime.id}`, registration);
+		}
+		for (const { runtime, sourceId } of latest.values()) {
 			if (!activeSources.has(sourceId)) continue;
 			const binding = this.taskRuntimeRegistry.binding(runtime.id);
 			if (binding?.owner === sourceId && binding.runtime === runtime) continue;

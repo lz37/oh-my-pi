@@ -58,40 +58,13 @@ interface ScopeTree {
 /** Build the task tree rooted at `rootId` (parent/child links), plus the caller itself. */
 function scopeTree(rootId: string, selfId: string, sessionKey?: string): ScopeTree {
 	const refs = AgentRegistry.global().list();
-	if (sessionKey !== undefined) {
-		// Session ownership is authoritative: two independent top-level sessions
-		// both name their agent "Main", so parent ids alone cannot separate their
-		// trees. Every ref minted in this process carries the root session key.
-		const ids = new Set<string>();
-		const depth = new Map<string, number>();
-		for (const ref of refs) {
-			if (ref.sessionKey === sessionKey) ids.add(ref.id);
-		}
-		if (!ids.has(selfId)) ids.add(selfId);
-		const depthOf = (id: string): number => {
-			const cached = depth.get(id);
-			if (cached !== undefined) return cached;
-			const seen = new Set<string>();
-			let current: string | undefined = id;
-			let level = 0;
-			while (current !== undefined && !seen.has(current)) {
-				seen.add(current);
-				const cachedParent = depth.get(current);
-				if (cachedParent !== undefined) {
-					level += cachedParent;
-					break;
-				}
-				level += 1;
-				current = refs.find(ref => ref.id === current)?.parentId;
-			}
-			const value = id === selfId ? Math.max(1, level - 1) : Math.max(0, level - 1);
-			depth.set(id, value);
-			return value;
-		};
-		return { ids, depthOf };
-	}
+	// Session ownership filters the global registry first; ancestry then keeps
+	// the grant rooted at this spawner. A nested external agent must not see a
+	// sibling subtree that merely shares the same top-level session.
+	const scoped =
+		sessionKey === undefined ? refs : refs.filter(ref => ref.sessionKey === sessionKey || ref.id === selfId);
 	const children = new Map<string, string[]>();
-	for (const ref of refs) {
+	for (const ref of scoped) {
 		if (!ref.parentId) continue;
 		const list = children.get(ref.parentId);
 		if (list) list.push(ref.id);

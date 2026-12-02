@@ -479,6 +479,123 @@ describe("task runtime registry", () => {
 		expect(after?.runtime).toBe(replacement);
 		expect(after?.generation).toBeGreaterThan(before.generation);
 		expect(after?.signal.aborted).toBe(false);
+		if (!after) throw new Error("replacement must stay registered");
+		let replacementAborts = 0;
+		after.signal.addEventListener("abort", () => {
+			replacementAborts += 1;
+		});
+		extension.syncTaskRuntimes(new Set(["ext-replace"]));
+		expect(replacementAborts).toBe(0);
+		expect(after.signal.aborted).toBe(false);
+		expect(extension.taskRuntimeRegistry.binding("replace-me")?.runtime).toBe(replacement);
+		expect(aborts).toBe(1);
+	});
+
+	it("keeps a runtime and its live handle when a factory unregisters it and fails", async () => {
+		const activeAgent: AgentDefinition = { ...EXTERNAL_AGENT, runtime: "active-unregister" };
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [activeAgent],
+			projectAgentsDir: null,
+		});
+		const extension = new ExtensionRuntime();
+		const started = Promise.withResolvers<{ agentId: string; signal: AbortSignal }>();
+		const release = Promise.withResolvers<void>();
+		const activeRuntime = fakeRuntime({
+			id: "active-unregister",
+			onSpawn: request => started.resolve({ agentId: request.agentId, signal: request.signal }),
+			onRun: async () => {
+				await release.promise;
+				return { outcome: "completed", output: "done" };
+			},
+			onDeliver: async () => ({ outcome: "injected" }),
+		});
+		await loadExtensionFromFactory(
+			pi => pi.registerTaskRuntime(activeRuntime),
+			"/tmp",
+			new EventBus(),
+			extension,
+			"ext-unregister",
+		);
+		const before = extension.taskRuntimeRegistry.binding("active-unregister");
+		if (!before) throw new Error("runtime must register");
+		const sess = Object.assign(session({}, [activeAgent]), {
+			getSessionId: () => "session-unregister",
+			getAgentId: () => "Main",
+			taskRuntimeRegistry: extension.taskRuntimeRegistry,
+		});
+		const running = runStructuredSubagent({
+			session: sess,
+			invocationKind: "task",
+			assignment: "stay active",
+			agent: "remote",
+			keepAlive: false,
+		});
+		const run = await started.promise;
+		try {
+			await expect(
+				loadExtensionFromFactory(
+					pi => {
+						pi.unregisterTaskRuntime("active-unregister");
+						throw new Error("late unregister failed");
+					},
+					"/tmp",
+					new EventBus(),
+					extension,
+					"ext-unregister",
+				),
+			).rejects.toThrow(/late unregister failed/);
+			expect(run.signal.aborted).toBe(false);
+			expect(extension.taskRuntimeRegistry.binding("active-unregister")).toMatchObject({
+				runtime: activeRuntime,
+				generation: before.generation,
+				signal: before.signal,
+			});
+			const live = getLiveExternalAgent(run.agentId);
+			expect(live).toBeDefined();
+			await expect(live?.deliver({ from: "Main", body: "still there" }, "aside")).resolves.toEqual({
+				outcome: "injected",
+			});
+		} finally {
+			release.resolve();
+			await running;
+		}
+	});
+
+	it("aborts and disposes an unregistered runtime once when the factory commits", async () => {
+		const extension = new ExtensionRuntime();
+		let disposals = 0;
+		const target = {
+			...fakeRuntime({ id: "remove-me" }),
+			dispose: async () => {
+				disposals += 1;
+			},
+		};
+		await loadExtensionFromFactory(
+			pi => pi.registerTaskRuntime(target),
+			"/tmp",
+			new EventBus(),
+			extension,
+			"ext-remove",
+		);
+		const before = extension.taskRuntimeRegistry.binding("remove-me");
+		if (!before) throw new Error("runtime must register");
+		let aborts = 0;
+		before.signal.addEventListener("abort", () => {
+			aborts += 1;
+		});
+		await loadExtensionFromFactory(
+			pi => pi.unregisterTaskRuntime("remove-me"),
+			"/tmp",
+			new EventBus(),
+			extension,
+			"ext-remove",
+		);
+		expect(aborts).toBe(1);
+		expect(before.signal.aborted).toBe(true);
+		expect(disposals).toBe(1);
+		expect(extension.taskRuntimeRegistry.get("remove-me")).toBeUndefined();
+		extension.disposeTaskRuntimes();
+		expect(disposals).toBe(1);
 	});
 
 	it("disposes an unloaded session runtime once and not again at teardown", async () => {
@@ -2326,6 +2443,41 @@ describe("agent-control plane", () => {
 		expect(b.control.grant().scope.sessionKey).toBe("session-b");
 		release();
 		releaseChild();
+	});
+
+	it("keeps nested external agents to their own parent subtree", async () => {
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Main", displayName: "Main", kind: "main", sessionKey: "session-a", session: null });
+		for (const [id, parentId] of [
+			["ParentA", "Main"],
+			["ParentB", "Main"],
+			["ExternalA", "ParentA"],
+			["ExternalB", "ParentB"],
+			["ChildA", "ExternalA"],
+		] as const) {
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId,
+				sessionKey: "session-a",
+				session: null,
+			});
+		}
+		const a = controlFor("ExternalA", "ParentA", 2, "session-a");
+		const ids = (await a.control.list()).map(row => row.id);
+		expect(ids).toEqual(expect.arrayContaining(["ParentA", "ExternalA", "ChildA"]));
+		expect(ids).not.toContain("ParentB");
+		expect(ids).not.toContain("ExternalB");
+		await expect(a.control.status({ agentId: "ParentA" })).resolves.toMatchObject({ id: "ParentA" });
+		await expect(a.control.status({ agentId: "ChildA" })).resolves.toMatchObject({ id: "ChildA" });
+		await expect(a.control.status({ agentId: "ExternalB" })).rejects.toThrow(/outside/);
+		await expect(a.control.send({ agentId: "ExternalB", message: "cross" })).resolves.toMatchObject({
+			outcome: "rejected",
+		});
+		IrcBus.global().park({ from: "ExternalB", to: "ExternalA", body: "cross-subtree" });
+		expect(await a.control.wait({ timeoutMs: 25 })).toEqual({ timedOut: true });
+		await expect(a.control.cancel({ agentId: "ExternalB" })).rejects.toThrow(/outside/);
 	});
 
 	it("enforces the advertised absolute depth cap", async () => {
