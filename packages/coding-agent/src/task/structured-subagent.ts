@@ -217,6 +217,12 @@ export interface StructuredSubagentRequest {
 	/** Preserve a completed temporary artifacts directory for an agent:// handle. */
 	retainArtifacts?: boolean;
 	/**
+	 * Caller-held global id reservation for an external spawn. The caller uses
+	 * the same id for its published job/progress identity; core must not suffix
+	 * it a second time. Released after admission or on terminal failure.
+	 */
+	externalIdReservation?: ExternalAgentIdReservation;
+	/**
 	 * Invoked instead of immediate cleanup when a temporary artifacts
 	 * directory is retained (`retainArtifacts`). Callers that outlive this
 	 * call — e.g. an async job body — take ownership of the returned
@@ -811,8 +817,14 @@ export async function reserveStructuredSubagentId(
 	return manager.allocate(sanitizeAgentId(identity?.label) ?? generateTaskName());
 }
 
+/** Caller-held global id reservation for an external handle. */
+export interface ExternalAgentIdReservation {
+	readonly id: string;
+	release(): void;
+}
+
 /** Reserve a process-global id for an external handle; never overwrite an existing ref. */
-function reserveExternalAgentId(base: string): { id: string; release: () => void } {
+export function reserveExternalAgentId(base: string): ExternalAgentIdReservation {
 	const registry = AgentRegistry.global();
 	let candidate = base;
 	for (let n = 2; ; n++) {
@@ -1176,11 +1188,19 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
 		// External handles are process-global even though the name allocator is
-		// session-local. Reserve a free global id before dispatch so two remote
-		// sessions cannot both claim `alpha` and silently replace each other.
-		const externalReservation = policy.external ? reserveExternalAgentId(id) : undefined;
+		// session-local. A caller that publishes the id (the task tool) reserves
+		// it before dispatch so its job/progress identity is the same as the live
+		// ref; otherwise reserve here. Never suffix a caller-reserved id twice.
+		let externalReservation = request.externalIdReservation;
 		if (externalReservation) {
 			id = externalReservation.id;
+		} else if (policy.external) {
+			externalReservation = reserveExternalAgentId(id);
+			id = externalReservation.id;
+		}
+		if (!policy.external) {
+			externalReservation?.release();
+			externalReservation = undefined;
 		}
 		if (!policy.external) await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
@@ -1289,6 +1309,17 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 						// launch rejects instead of returning an unused id.
 						ensureLive();
 						const admitted = Promise.withResolvers<{ id: string; agent: string }>();
+						let admissionSettled = false;
+						const resolveAdmission = (): void => {
+							if (admissionSettled) return;
+							admissionSettled = true;
+							admitted.resolve({ id: childId, agent: target.name });
+						};
+						const rejectAdmission = (error: unknown): void => {
+							if (admissionSettled) return;
+							admissionSettled = true;
+							admitted.reject(error);
+						};
 						void runStructuredSubagent({
 							session: request.session,
 							invocationKind: "task",
@@ -1308,17 +1339,29 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 							externalOrigin: true,
 							onAdmitted: () => {
 								ensureLive();
-								admitted.resolve({ id: childId, agent: target.name });
+								resolveAdmission();
 							},
-						}).catch(error => {
-							admitted.reject(error);
-							logger.warn("Agent-control spawn failed", {
-								parent: id,
-								childId,
-								agent: target.name,
-								error: error instanceof Error ? error.message : String(error),
-							});
-						});
+						}).then(
+							settled => {
+								if (admissionSettled) return;
+								const result = settled.result;
+								rejectAdmission(
+									new TaskRuntimeError(
+										"spawn",
+										`Native child "${childId}" finished without being admitted (exitCode ${result.exitCode}${result.aborted ? `, aborted: ${result.abortReason ?? "cancelled"}` : ""}${result.error ? `, error: ${result.error}` : ""}).`,
+									),
+								);
+							},
+							error => {
+								rejectAdmission(error);
+								logger.warn("Agent-control spawn failed", {
+									parent: id,
+									childId,
+									agent: target.name,
+									error: error instanceof Error ? error.message : String(error),
+								});
+							},
+						);
 						return admitted.promise;
 					},
 				});

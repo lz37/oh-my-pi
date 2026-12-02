@@ -56,9 +56,11 @@ import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
+	type ExternalAgentIdReservation,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
+	reserveExternalAgentId,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
 	StructuredSubagentError,
@@ -518,6 +520,7 @@ interface SyncSpawnRef {
 	index: number;
 	run?: SpawnRun;
 	preAllocatedId?: string;
+	externalIdReservation?: ExternalAgentIdReservation;
 }
 
 /** Merged view of a sync spawn set's payloads: joined text plus flattened results/usage/paths. */
@@ -1049,6 +1052,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
+		externalIdReservation?: ExternalAgentIdReservation;
 	}): SpawnRun {
 		const { agentId } = spawn;
 		const onWakeJob =
@@ -1064,12 +1068,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId,
 					spawn.index,
 					spawn.detached,
+					spawn.externalIdReservation,
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
 					onWakeJob,
 				),
-			{ agentId, detached: spawn.detached },
+			{
+				agentId,
+				detached: spawn.detached,
+				...(spawn.externalIdReservation ? { externalIdReservation: spawn.externalIdReservation } : {}),
+			},
 		);
 	}
 
@@ -1086,6 +1095,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<SpawnRun | undefined> {
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
+		let external = false;
 		try {
 			const preflight = await this.#resolveSpawnPreflight(spawn);
 			// An external runtime that did not opt into speculation must be
@@ -1093,14 +1103,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			// discarded item. `speculativeLaunch` is the adaptor's declaration.
 			if (preflight.external && preflight.runtimeCapabilities.speculativeLaunch !== true) return undefined;
 			blocking = preflight.effectiveAgent.blocking === true;
+			external = preflight.external;
 		} catch {
 			return undefined;
 		}
 		const detached =
 			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
-		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
-		if (signal.aborted) return undefined;
-		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+		let agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
+		const externalIdReservation = external ? reserveExternalAgentId(agentId) : undefined;
+		if (externalIdReservation) agentId = externalIdReservation.id;
+		if (signal.aborted) {
+			externalIdReservation?.release();
+			return undefined;
+		}
+		return this.#launch({ toolCallId, params: spawn, index, agentId, detached, externalIdReservation });
 	}
 
 	#getSpawnSemaphore(): Semaphore {
@@ -1319,6 +1335,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			index: number;
 			blocking: boolean;
 			run: SpawnRun | undefined;
+			externalIdReservation?: ExternalAgentIdReservation;
 			progress: AgentProgress;
 		}> = [];
 		for (const [index, item] of spawnItems.entries()) {
@@ -1326,8 +1343,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const policy = policies[index]!;
 			const agentSource = policy.agent.source;
 			const run = adopted.get(index);
-			const agentId =
+			const baseAgentId =
 				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
+			const externalIdReservation =
+				run?.identity.externalIdReservation ?? (policy.external ? reserveExternalAgentId(baseAgentId) : undefined);
+			const agentId = externalIdReservation?.id ?? baseAgentId;
 			const assignment = spawnAssignment(item);
 			spawns.push({
 				agentId,
@@ -1335,6 +1355,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				index,
 				blocking: itemBlocking[index],
 				run,
+				externalIdReservation,
 				progress: {
 					index,
 					id: agentId,
@@ -1403,6 +1424,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					toolCallId,
 					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
 					agentId: spawn.agentId,
+					externalIdReservation: spawn.externalIdReservation,
 					run: spawn.run,
 					progress: spawn.progress,
 					ircEnabled,
@@ -1419,6 +1441,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const message = error instanceof Error ? error.message : String(error);
 				// An adopted run already executes; without its job nothing would own it.
 				spawn.run?.discard(`background job registration failed: ${message}`);
+				spawn.externalIdReservation?.release();
 				failedSchedules.push(`${spawn.agentId}: ${message}`);
 				spawn.progress.status = "failed";
 			}
@@ -1523,6 +1546,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				item: spawn.item,
 				index: spawn.index,
 				preAllocatedId: spawn.agentId,
+				externalIdReservation: spawn.externalIdReservation,
 				run: spawn.run,
 			})),
 			onItemProgress: onUpdate
@@ -1614,6 +1638,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		toolCallId: string;
 		spawnParams: TaskParams;
 		agentId: string;
+		/** Caller-held external id reservation for the same `agentId`. */
+		externalIdReservation?: ExternalAgentIdReservation;
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
 		progress: AgentProgress;
@@ -1621,7 +1647,18 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 	}): string {
-		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
+		const {
+			manager,
+			toolCallId,
+			spawnParams,
+			agentId,
+			externalIdReservation,
+			run,
+			progress,
+			ircEnabled,
+			buildDetails,
+			onUpdate,
+		} = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
@@ -1697,6 +1734,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: progress.index,
 					agentId,
 					detached: true,
+					externalIdReservation,
 				}));
 				activeRun.attach({
 					signal: runSignal,
@@ -1852,6 +1890,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: spawn.index,
 					agentId: spawn.preAllocatedId,
 					detached: false,
+					externalIdReservation: spawn.externalIdReservation,
 				});
 			run.attach({ signal, onUpdate });
 			return await run.result;
@@ -1980,6 +2019,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		preAllocatedId?: string,
 		spawnIndex = 0,
 		detached = false,
+		externalIdReservation?: ExternalAgentIdReservation,
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
@@ -2012,6 +2052,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				// `name` is the spawn handle: keep it for id allocation when this
 				// path did not pre-reserve one. Do not treat it as a HUD description.
 				identity: { id: preAllocatedId, label: params.name },
+				externalIdReservation,
 				index: spawnIndex,
 				parentToolCallId: toolCallId,
 				detached,

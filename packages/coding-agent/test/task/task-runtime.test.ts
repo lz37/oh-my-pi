@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { cancelAgentRegistration } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AGENT_KILL_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -1944,6 +1947,71 @@ describe("remote native dispatch", () => {
 		}
 	});
 
+	it.each([
+		{ label: "failed", aborted: false, error: "child failed before admission" },
+		{ label: "cancelled", aborted: true, error: undefined },
+	])("rejects a $label native child that never reached admission", async ({ label, aborted, error }) => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [NATIVE_AGENT, EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		const dispatched = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
+			dispatched.resolve();
+			return {
+				index: 0,
+				id: "Child",
+				agent: "worker",
+				agentSource: "user",
+				task: "child work",
+				exitCode: 1,
+				output: "",
+				stderr: error ?? "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 0,
+				requests: 0,
+				aborted,
+				...(error ? { error } : {}),
+			} as Awaited<ReturnType<typeof executorModule.runSubprocess>>;
+		});
+		let rejection: unknown;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onRun: async (_emit, _signal, spawnRequest) => {
+					try {
+						await spawnRequest.host.agents.task({ agent: "worker", task: "child work" });
+					} catch (spawnError) {
+						rejection = spawnError;
+					}
+					return { outcome: "completed", output: "done" };
+				},
+			}),
+			"ext",
+		);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), `omp-runtime-${label}-`));
+		const sess = Object.assign(session({}, [NATIVE_AGENT, EXTERNAL_AGENT]), {
+			getSessionFile: () => path.join(root, "session.jsonl"),
+		});
+		try {
+			const settled = await runStructuredSubagent({
+				session: sess,
+				invocationKind: "task",
+				assignment: "Do remote work.",
+				agent: "remote",
+				keepAlive: false,
+			});
+			expect(settled.result.exitCode).toBe(0);
+			await dispatched.promise;
+			expect(rejection).toBeInstanceOf(Error);
+			if (!(rejection instanceof Error)) throw new Error("child admission must reject");
+			expect(rejection.message).toMatch(/without being admitted/);
+			expect(rejection.message).not.toContain("spawned");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses external runtimes below an external origin at policy resolution", async () => {
 		TaskRuntimeRegistry.global().register(fakeRuntime({ id: "fake" }), "ext");
 		await expect(
@@ -2616,6 +2684,73 @@ describe("task tool external model validation", () => {
 		);
 		expect(dispatchedModel).toBe("gemini-3-flash");
 		expect(result.content.some(part => part.type === "text" && /invalid `model`/.test(part.text))).toBe(false);
+	});
+});
+
+describe("task tool external identity", () => {
+	it("publishes the reserved suffixed id for jobs, IRC, kill, and the live ref", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: () => {} });
+		const spawned = Promise.withResolvers<string>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => spawned.resolve(request.agentId),
+				onDeliver: async () => ({ outcome: "injected" }),
+			}),
+			"ext",
+		);
+		// Force the global external id reservation to suffix: a pre-existing ref
+		// owns the base name the session-local allocator will hand out.
+		AgentRegistry.global().register({
+			id: "Alpha",
+			displayName: "Alpha",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-collision",
+			session: null,
+		});
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		const sess = Object.assign(session({ "async.enabled": true }, [EXTERNAL_AGENT]), {
+			asyncJobManager: manager,
+			agentRegistry: AgentRegistry.global(),
+			getSessionId: () => "session-collision",
+			getAgentId: () => "Main",
+		});
+		try {
+			const tool = await TaskTool.create(sess);
+			const result = await tool.execute(
+				"tc-external-collision",
+				{ agent: "remote", task: "do the work", name: "Alpha" },
+				new AbortController().signal,
+			);
+			const jobId = result.details?.async?.jobId;
+			const progressId = result.details?.progress?.[0]?.id;
+			expect(jobId).toBe("Alpha-2");
+			expect(progressId).toBe("Alpha-2");
+			expect(result.content.some(part => part.type === "text" && part.text.includes("Alpha-2"))).toBe(true);
+			const spawnedId = await spawned.promise;
+			expect(`spawned:${spawnedId}`).toBe("spawned:Alpha-2");
+			expect(AgentRegistry.global().get(spawnedId)).toMatchObject({
+				id: "Alpha-2",
+				kind: "sub",
+				parentId: "Main",
+			});
+			for (let i = 0; i < 100 && !getLiveExternalAgent("Alpha-2"); i++) await Bun.sleep(1);
+			expect(getLiveExternalAgent("Alpha-2")).toBeDefined();
+			const receipt = await IrcBus.global().send({ from: "Main", to: "Alpha-2", body: "ping" });
+			expect(receipt.outcome).toBe("injected");
+			await manager.getJob(jobId!)?.promise;
+			expect(getLiveExternalAgent("Alpha-2")).toBeDefined();
+			expect(AgentRegistry.global().get("Alpha")).toBeDefined();
+			await expect(cancelAgentRegistration(sess, "Main", "Alpha-2", AGENT_KILL_LABEL)).resolves.toMatchObject({
+				status: "cancelled",
+			});
+			expect(AgentRegistry.global().get("Alpha-2")).toBeUndefined();
+		} finally {
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
 	});
 });
 
